@@ -2,7 +2,7 @@ name: Build and Publish Images
 
 on:
   push:
-    branches: [src]
+    branches: [hub]
     tags: ['v*']
     paths-ignore:
       - '**.md'

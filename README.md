@@ -1,164 +1,164 @@
 # wkby-hub
 
-多架构自托管双服务栈（`gateway` 网关 + `console` 管理面板），原生支持 `linux/amd64` 与 `linux/arm64`，已内置自定义出站协议头对齐，开箱即用，无需额外挂载补丁文件。
+多架构自托管双服务栈（`gateway` 网关 + `console` 管理面板），原生支持 `linux/amd64` 与 `linux/arm64`，已内置自定义出站协议头对齐，开箱即用。
 
-## 目录结构
+## 镜像列表（AMD64 & ARM64）
 
-```text
-wkby-hub/
-├── gateway/                # API 网关服务（Go，监听 :7863）
-├── console/                # Web 管理面板（Python + Next.js，监听 :7864）
-├── docker-compose.yml      # 生产环境一键编排文件
-├── config.example.json     # 网关配置模板
-└── .github/workflows/      # 多架构镜像自动构建（GHCR）
-```
-
-## 预构建镜像（AMD64 & ARM64）
-
-每次推送代码到 `src` 分支或打 `v*` 标签，GitHub Actions 会自动构建并发布双架构镜像：
-
-- 网关镜像：`ghcr.io/oceanxux/wkby-hub-gateway:latest`
-- 面板镜像：`ghcr.io/oceanxux/wkby-hub-console:latest`
+- 网关容器（`wkby-gateway`，监听 `7863`）：`ghcr.io/oceanxux/wkby-hub-gateway:latest`
+- 面板容器（`wkby-console`，监听 `6891 -> 7864`）：`ghcr.io/oceanxux/wkby-hub-console:latest`
 
 ---
 
-## 快速部署（Docker Compose，推荐）
+## 一、Docker Compose 快速部署（直接复制使用）
 
-### 1. 准备目录与配置文件
-
-在服务器创建一个部署目录（例如 `/opt/wkby-hub`）：
+### 1. 创建目录
 
 ```bash
 mkdir -p /opt/wkby-hub/{auths,data,wb2api-data}
 cd /opt/wkby-hub
-
-# 下载 compose 与配置模板（来自 src 分支）
-curl -fsSLO https://raw.githubusercontent.com/oceanxux/wkby-hub/src/docker-compose.yml
-curl -fsSLO https://raw.githubusercontent.com/oceanxux/wkby-hub/src/config.example.json
-cp config.example.json config.json
 ```
 
-### 2. 配置密钥与权限
+### 2. 复制保存 `docker-compose.yml`
 
-1. 生成一个随机强密钥，并填入 `config.json` 的 `"api_key"` 字段：
+> 需核对两处：
+> 1. `WB2API_KEY`：改成你自己的强密钥（与下方 `config.json` 里的 `api_key` 保持一致）；
+> 2. `group_add`：执行 `stat -c '%g' /var/run/docker.sock` 查看宿主机 Docker 组 GID，若不是 `997` 请替换为实际值。
 
-```bash
-KEY=$(openssl rand -hex 16)
-echo "WB2API_KEY=${KEY}" > .env
-sed -i "s/CHANGE_ME_STRONG_KEY/${KEY}/g" config.json
+```yaml
+services:
+  gateway:
+    image: ghcr.io/oceanxux/wkby-hub-gateway:latest
+    container_name: wkby-gateway
+    restart: unless-stopped
+    environment:
+      - TZ=Asia/Shanghai
+      - WB2A_UA_STYLE=cli
+      - WB2A_DEVICE_HEADERS=off
+    ports:
+      - "127.0.0.1:7863:7863"
+    volumes:
+      - ./auths:/app/auths
+      - ./wb2api-data:/app/data
+      - ./config.json:/app/config.json:ro
+
+  console:
+    image: ghcr.io/oceanxux/wkby-hub-console:latest
+    container_name: wkby-console
+    restart: unless-stopped
+    depends_on:
+      - gateway
+    user: "10001:10001"
+    group_add:
+      - "997"
+    environment:
+      - TZ=Asia/Shanghai
+      - HOME=/app
+      - WB_FIX_OWNERSHIP=0
+      - WB2API_BASE=http://gateway:7863
+      - WB2API_KEY=CHANGE_ME_STRONG_KEY
+      - WB2API_CONTAINER=wkby-gateway
+      - WB_SECURE_COOKIE=true
+    ports:
+      - "127.0.0.1:6891:7864"
+    volumes:
+      - ./data:/app/data
+      - ./auths:/opt/workbuddy2api/auths
+      - ./config.json:/opt/workbuddy2api/config.json
+      - ./wb2api-data:/opt/workbuddy2api/data
+      - /var/run/docker.sock:/var/run/docker.sock
 ```
 
-2. 调整目录属主（容器默认以 UID/GID `10001:10001` 运行）：
+### 3. 复制保存 `config.json`
+
+将 `api_key` 替换为与 `docker-compose.yml` 中 `WB2API_KEY` 相同的强密钥：
+
+```json
+{
+  "listen": ":7863",
+  "api_key": "CHANGE_ME_STRONG_KEY",
+  "auth_dir": "./auths",
+  "state_file": "./data/state.json",
+  "admin": {
+    "enabled": true
+  },
+  "global": {
+    "enabled": true,
+    "chat_base": "",
+    "billing_base": ""
+  },
+  "schedule": {
+    "checkin_hours": [9, 21],
+    "activity_hours": [10],
+    "keepalive_hours": [22],
+    "checkin_enabled": true,
+    "activity_enabled": true,
+    "keepalive_enabled": true,
+    "travel_enabled": false,
+    "school_enabled": false,
+    "cat_enabled": false,
+    "random_delay_minutes": 10,
+    "account_delay_min_seconds": 120,
+    "account_delay_max_seconds": 300
+  },
+  "upstream": {
+    "timeout_seconds": 120,
+    "header_timeout_seconds": 120,
+    "idle_timeout_seconds": 300,
+    "user_agent": "WorkBuddy/5.12.5 WorkBuddy/5.12.5 CLI/2.181.0",
+    "client_version": "5.12.5",
+    "cli_version": "2.181.0",
+    "client_name": "WorkBuddy",
+    "gzip_body": true,
+    "http2": false,
+    "ua_style": "cli",
+    "device_headers": "off"
+  },
+  "prompt": {
+    "mode": "passthrough",
+    "file": ""
+  },
+  "session_sticky": {
+    "enabled": true,
+    "ttl": "30m",
+    "gc_interval": "5m"
+  }
+}
+```
+
+### 4. 设置权限并启动
 
 ```bash
 chown -R 10001:10001 auths data wb2api-data config.json
-chmod 600 config.json .env
-```
+chmod 600 config.json
 
-3. 核对宿主机 Docker 组 GID（用于面板容器通过 `docker.sock` 管理网关重启/读日志）：
-
-```bash
-stat -c '%g' /var/run/docker.sock
-```
-
-如果输出结果不是 `997`，请将 `docker-compose.yml` 中 `console.group_add` 的 `"997"` 改为宿主机实际 GID。
-
-### 3. 启动服务
-
-```bash
 docker compose pull
 docker compose up -d
 ```
 
-检查状态与健康度：
+验证启动状态：
 
 ```bash
 docker compose ps
 curl -s http://127.0.0.1:7863/healthz
 ```
 
-### 4. 默认端口与反向代理
-
-- 网关 API：`127.0.0.1:7863`
-- 管理面板：`127.0.0.1:6891`（映射到容器内 `7864`）
-
-默认仅监听本机回环地址，公网访问请配合 Nginx / Caddy / 1Panel 反向代理并开启 HTTPS（已默认开启 `WB_SECURE_COOKIE=true`）。
+> 默认仅监听 `127.0.0.1:7863`（网关）与 `127.0.0.1:6891`（面板），公网访问请配置 Nginx / Caddy / 1Panel 反向代理并启用 HTTPS。
 
 ---
 
-## 单容器 Docker Run 用法（不使用 Compose）
-
-如需手动分别启动两个容器：
+## 二、常用运维命令
 
 ```bash
-docker network create wkby-net
-
-# 1. 启动网关
-docker run -d \
-  --name wkby-gateway \
-  --network wkby-net \
-  --restart unless-stopped \
-  -e TZ=Asia/Shanghai \
-  -e WB2A_UA_STYLE=cli \
-  -e WB2A_DEVICE_HEADERS=off \
-  -p 127.0.0.1:7863:7863 \
-  -v $(pwd)/auths:/app/auths \
-  -v $(pwd)/wb2api-data:/app/data \
-  -v $(pwd)/config.json:/app/config.json:ro \
-  ghcr.io/oceanxux/wkby-hub-gateway:latest
-
-# 2. 启动面板（将 997 替换为宿主机 docker.sock 实际 GID）
-docker run -d \
-  --name wkby-console \
-  --network wkby-net \
-  --restart unless-stopped \
-  --user 10001:10001 \
-  --group-add 997 \
-  -e TZ=Asia/Shanghai \
-  -e HOME=/app \
-  -e WB_FIX_OWNERSHIP=0 \
-  -e WB2API_BASE=http://wkby-gateway:7863 \
-  -e WB2API_KEY="替换成config.json里的api_key" \
-  -e WB2API_CONTAINER=wkby-gateway \
-  -e WB_SECURE_COOKIE=true \
-  -p 127.0.0.1:6891:7864 \
-  -v $(pwd)/data:/app/data \
-  -v $(pwd)/auths:/opt/workbuddy2api/auths \
-  -v $(pwd)/config.json:/opt/workbuddy2api/config.json \
-  -v $(pwd)/wb2api-data:/opt/workbuddy2api/data \
-  -v /var/run/docker.sock:/var/run/docker.sock \
-  ghcr.io/oceanxux/wkby-hub-console:latest
-```
-
----
-
-## 日常运维命令
-
-```bash
-# 查看实时日志
+# 查看日志
 docker compose logs -f gateway
 docker compose logs -f console
 
-# 更新到最新镜像
+# 拉取最新镜像并更新
 docker compose pull && docker compose up -d
 
-# 仅重启网关（修改 config.json 后）
+# 修改 config.json 后重启网关
 docker compose restart gateway
 
-# 备份核心数据（账号凭证 + 状态 + 配置）
-tar -czf wkby-backup-$(date +%F).tar.gz auths data wb2api-data config.json .env
-```
-
-## 本地从源码构建（可选）
-
-如果不想拉取 GHCR 镜像，也可以在克隆 `src` 分支后本地直接构建：
-
-```bash
-git clone -b src https://github.com/oceanxux/wkby-hub.git
-cd wkby-hub
-
-docker build -t ghcr.io/oceanxux/wkby-hub-gateway:latest ./gateway
-docker build \
-  --build-arg UPSTREAM_IMAGE=ghcr.io/oceanxux/wkby-hub-gateway:latest \
-  -t ghcr.io/oceanxux/wkby-hub-console:latest ./console
+# 备份凭证、数据与配置
+tar -czf wkby-backup-$(date +%F).tar.gz auths data wb2api-data config.json docker-compose.yml
 ```
