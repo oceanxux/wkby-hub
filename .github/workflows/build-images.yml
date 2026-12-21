@@ -4,6 +4,8 @@ on:
   push:
     branches: [src]
     tags: ['v*']
+    paths-ignore:
+      - '**.md'
   workflow_dispatch:
 
 permissions:
