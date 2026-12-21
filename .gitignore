@@ -1,0 +1,12 @@
+# Runtime data & secrets (never commit)
+auths/
+data/
+wb2api-data/
+config.json
+.env
+*.bak
+*.log
+.DS_Store
+__pycache__/
+*.pyc
+node_modules/

@@ -1,0 +1,42 @@
+services:
+  gateway:
+    image: ghcr.io/oceanxux/wkby-hub-gateway:latest
+    container_name: wkby-gateway
+    restart: unless-stopped
+    environment:
+      - TZ=Asia/Shanghai
+      - WB2A_UA_STYLE=cli
+      - WB2A_DEVICE_HEADERS=off
+    ports:
+      - "127.0.0.1:7863:7863"
+    volumes:
+      - ./auths:/app/auths
+      - ./wb2api-data:/app/data
+      - ./config.json:/app/config.json:ro
+
+  console:
+    image: ghcr.io/oceanxux/wkby-hub-console:latest
+    container_name: wkby-console
+    restart: unless-stopped
+    depends_on:
+      - gateway
+    user: "10001:10001"
+    # Adjust group_add to your host docker group GID (stat -c '%g' /var/run/docker.sock)
+    group_add:
+      - "997"
+    environment:
+      - TZ=Asia/Shanghai
+      - HOME=/app
+      - WB_FIX_OWNERSHIP=0
+      - WB2API_BASE=http://gateway:7863
+      - WB2API_KEY=${WB2API_KEY:-CHANGE_ME_STRONG_KEY}
+      - WB2API_CONTAINER=wkby-gateway
+      - WB_SECURE_COOKIE=true
+    ports:
+      - "127.0.0.1:6891:7864"
+    volumes:
+      - ./data:/app/data
+      - ./auths:/opt/workbuddy2api/auths
+      - ./config.json:/opt/workbuddy2api/config.json
+      - ./wb2api-data:/opt/workbuddy2api/data
+      - /var/run/docker.sock:/var/run/docker.sock
