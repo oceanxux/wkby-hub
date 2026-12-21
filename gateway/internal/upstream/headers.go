@@ -62,29 +62,10 @@ func (c *Client) cliVersion() string {
 	return defaultCliVersion
 }
 
-// defaultWorkBuddyUAFor 组装默认客户端出站 UA。
-//
-// 默认（ua_style 空/desktop）对齐官方 WorkBuddy 桌面端的单段式：
-//
-//	CN:     `WorkBuddy/<clientVersion>`
-//	global: `WorkBuddy AI/<clientVersion>`（保留平台段品牌语义）
-//
-// ua_style=cli 时保留旧版三段式（官方 CLI 形态）：
-//
-//	`WorkBuddy/<clientVersion> <platform>/<clientVersion> CLI/<cliVersion>`
-//
-// global 账号送错平台段（`WorkBuddy` 非 `WorkBuddy AI`）可能触发上游 403 code
-// 11140 "request illegal" 风控。官方无任何 UA 随机化，故默认确定性。
-// realm 判定委托 auth.Realm()（含全局开关逃生门）。
+// defaultWorkBuddyUAFor 组装默认客户端出站 UA（对齐本地 WorkBuddy AI 5.12.x 实测抓包）。
+// 官方客户端无论国内/国际版均发送三段式 `WorkBuddy/<ver> WorkBuddy/<ver> CLI/<cli>`。
 func (c *Client) defaultWorkBuddyUAFor(a *auth.Auth) string {
-	platform := "WorkBuddy"
-	if a != nil && a.IsGlobal() {
-		platform = "WorkBuddy AI"
-	}
-	if c.uaStyle() == uaStyleCLI {
-		return "WorkBuddy/" + c.clientVersion() + " " + platform + "/" + c.clientVersion() + " CLI/" + c.cliVersion()
-	}
-	return platform + "/" + c.clientVersion()
+	return "WorkBuddy/" + c.clientVersion() + " WorkBuddy/" + c.clientVersion() + " CLI/" + c.cliVersion()
 }
 
 // uaStyle 生效的 UA 形态：空/未知值回落 desktop（安全默认），仅显式 cli 走三段式。
@@ -111,17 +92,9 @@ func (c *Client) userAgent(a *auth.Auth) string {
 	return c.defaultWorkBuddyUAFor(a)
 }
 
-// legacyCLIUA 强制三段式 CLI UA（`WorkBuddy/<ver> <platform>/<ver> CLI/<cliVer>`）。
-//
-// 只给有 UA 门禁的端点用（`/v3/config`：历史上只有三段式能过，单段/网页 UA 被
-// 400 code 12403 拒）。不受 upstream.ua_style 影响——默认改成桌面单段后，这个端点
-// 仍然必须发 CLI 形态，否则模型目录会静默缺模型（2026-11-28 审查）。
+// legacyCLIUA 强制三段式 CLI UA（对齐本地 WorkBuddy AI 5.12.x 实测抓包）。
 func (c *Client) legacyCLIUA(a *auth.Auth) string {
-	platform := "WorkBuddy"
-	if a != nil && a.IsGlobal() {
-		platform = "WorkBuddy AI"
-	}
-	return "WorkBuddy/" + c.clientVersion() + " " + platform + "/" + c.clientVersion() + " CLI/" + c.cliVersion()
+	return "WorkBuddy/" + c.clientVersion() + " WorkBuddy/" + c.clientVersion() + " CLI/" + c.cliVersion()
 }
 
 // billingUA 白名单类（billing/checkin/banner）出站 UA。

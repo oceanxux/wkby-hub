@@ -276,10 +276,10 @@ func TestGlobalModelsV3UsesCLIUA(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if ua := uas[v3ConfigPath]; ua != "WorkBuddy/6.0.0 WorkBuddy AI/6.0.0 CLI/9.9.9" {
+	if ua := uas[v3ConfigPath]; ua != "WorkBuddy/6.0.0 WorkBuddy/6.0.0 CLI/9.9.9" {
 		t.Errorf("/v3/config UA=%q want CLI 三段式", ua)
 	}
-	if ua := uas["/v2/enterprises/personal/models"]; ua != "WorkBuddy AI/6.0.0" {
-		t.Errorf("/v2 UA=%q want 默认桌面单段", ua)
+	if ua := uas["/v2/enterprises/personal/models"]; ua != "WorkBuddy/6.0.0 WorkBuddy/6.0.0 CLI/9.9.9" {
+		t.Errorf("/v2 UA=%q want CLI 三段式", ua)
 	}
 }

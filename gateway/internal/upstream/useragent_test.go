@@ -154,12 +154,12 @@ func TestFetchModelsUsesConfiguredUA(t *testing.T) {
 // --- UA 对齐官方 WorkBuddy 桌面端（issue #497）---
 
 const (
-	defaultUAString      = "WorkBuddy/5.11.3"
-	defaultCLIUAString   = "WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.63.2"
+	defaultUAString      = "WorkBuddy/5.12.5 WorkBuddy/5.12.5 CLI/2.181.0"
+	defaultCLIUAString   = "WorkBuddy/5.12.5 WorkBuddy/5.12.5 CLI/2.181.0"
 	explicitString       = "MyCustomAgent/3.1"
-	clientVerUAString    = "WorkBuddy/6.0.0"
-	clientVerCLIUAString = "WorkBuddy/6.0.0 WorkBuddy/6.0.0 CLI/2.63.2"
-	billingUAWorkBuddy   = "WorkBuddy/5.11.3"
+	clientVerUAString    = "WorkBuddy/6.0.0 WorkBuddy/6.0.0 CLI/2.181.0"
+	clientVerCLIUAString = "WorkBuddy/6.0.0 WorkBuddy/6.0.0 CLI/2.181.0"
+	billingUAWorkBuddy   = "WorkBuddy/5.12.5"
 	billingUACustomVer   = "WorkBuddy/6.0.0"
 	billingUAAgentString = "BillingAgent/1"
 )

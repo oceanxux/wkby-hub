@@ -47,10 +47,13 @@ func TestAgentPurposeHeadersSet(t *testing.T) {
 		header string
 		want   string
 	}{
+		{"X-Agent-Intent", "craft"},
 		{"X-Agent-Purpose", "conversation"},
+		{"X-Agent-Runtime", "local-agent"},
 		{"X-IDE-Name", "WorkBuddy"},
 		{"X-IDE-Type", "WorkBuddy"},
-		{"X-Product", "WorkBuddy"},
+		{"X-Private-Data", "true"},
+		{"X-Product", "SaaS"},
 	} {
 		if got := h.Get(tc.header); got != tc.want {
 			t.Errorf("%s = %q want %q", tc.header, got, tc.want)
@@ -72,17 +75,17 @@ func TestAttributionIncludesIDEVersion(t *testing.T) {
 		{"X-IDE-Name", "WorkBuddy"},
 		{"X-IDE-Type", "WorkBuddy"},
 		{"X-IDE-Version", "6.0.0"},
-		{"X-Product", "WorkBuddy"},
+		{"X-Product", "SaaS"},
 	} {
 		if got := h.Get(tc.header); got != tc.want {
 			t.Errorf("%s = %q want %q", tc.header, got, tc.want)
 		}
 	}
-	// X-IDE-Version 缺省（client_version 空）= 内置默认 5.11.3，且四头齐全。
+	// X-IDE-Version 缺省（client_version 空）= 内置默认 5.12.5，且四头齐全。
 	c2 := &Client{ClientName: "WorkBuddy"}
 	h2 := chatHeadersReq(t, c2, a, "")
-	if got := h2.Get("X-IDE-Version"); got != "5.11.3" {
-		t.Errorf("X-IDE-Version = %q want %q (default)", got, "5.11.3")
+	if got := h2.Get("X-IDE-Version"); got != "5.12.5" {
+		t.Errorf("X-IDE-Version = %q want %q (default)", got, "5.12.5")
 	}
 	// 显式 ClientName="SaaS" 时 X-IDE-Version 不设（还原旧行为：只有 X-Product=SaaS）。
 	c3 := &Client{ClientName: "SaaS"}
@@ -99,10 +102,10 @@ func TestProductDefaultWorkBuddyFingerprint(t *testing.T) {
 	c := &Client{} // ClientName 空 → 默认 WorkBuddy 指纹
 	h := chatHeadersReq(t, c, a, "")
 	for hdr, want := range map[string]string{
-		"X-Product":       "WorkBuddy",
+		"X-Product":       "SaaS",
 		"X-IDE-Name":      "WorkBuddy",
 		"X-IDE-Type":      "WorkBuddy",
-		"X-IDE-Version":   "5.11.3",
+		"X-IDE-Version":   "5.12.5",
 		"X-Agent-Purpose": "conversation",
 	} {
 		if got := h.Get(hdr); got != want {
@@ -132,14 +135,17 @@ func TestProductWorkBuddy_WhenConfigured(t *testing.T) {
 	a := &auth.Auth{AccessToken: "at", UID: "u1"}
 	c := &Client{ClientName: "WorkBuddy"}
 	h := chatHeadersReq(t, c, a, "")
-	if got := h.Get("X-Product"); got != "WorkBuddy" {
-		t.Errorf("X-Product = %q want %q", got, "WorkBuddy")
+	if got := h.Get("X-Product"); got != "SaaS" {
+		t.Errorf("X-Product = %q want %q", got, "SaaS")
 	}
-	// client_name 其他值也应跟随。
+	// client_name 其他值时 X-IDE-Name/Type 跟随，X-Product 保持 SaaS（5.12.5 抓包口径）。
 	c2 := &Client{ClientName: "MyEditor"}
 	h2 := chatHeadersReq(t, c2, a, "")
-	if got := h2.Get("X-Product"); got != "MyEditor" {
-		t.Errorf("X-Product = %q want %q", got, "MyEditor")
+	if got := h2.Get("X-IDE-Name"); got != "MyEditor" {
+		t.Errorf("X-IDE-Name = %q want %q", got, "MyEditor")
+	}
+	if got := h2.Get("X-Product"); got != "SaaS" {
+		t.Errorf("X-Product = %q want %q", got, "SaaS")
 	}
 }
 

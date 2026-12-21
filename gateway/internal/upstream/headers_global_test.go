@@ -10,7 +10,7 @@ import (
 
 // globalUAString global realm 默认出站 UA：官方桌面端单段式，品牌为国际版
 // `WorkBuddy AI`（issue #497：保留平台段语义，去掉重复 WorkBuddy 段与 CLI 段）。
-const globalUAString = "WorkBuddy AI/5.11.3"
+const globalUAString = "WorkBuddy/5.12.5 WorkBuddy/5.12.5 CLI/2.181.0"
 
 // TestChatHeadersGlobalRealm global 账号的 chat 请求头对齐 intl 三件套：
 //  1. UA 含 `WorkBuddy AI/<v>` 平台段（非 CN 的 `WorkBuddy/<v>`）；
@@ -136,22 +136,19 @@ func TestDefaultWorkBuddyUAForGlobal(t *testing.T) {
 	if got := c.defaultWorkBuddyUAFor(&auth.Auth{Domain: "www.workbuddy.ai"}); got != globalUAString {
 		t.Errorf("defaultWorkBuddyUAFor(global) = %q want %q", got, globalUAString)
 	}
-	// version 覆盖仍生效：global 平台段跟随 clientVersion。
 	c2 := &Client{ClientVersion: "6.0.0"}
-	if got := c2.defaultWorkBuddyUAFor(&auth.Auth{Domain: "www.workbuddy.ai"}); got != "WorkBuddy AI/6.0.0" {
+	if got := c2.defaultWorkBuddyUAFor(&auth.Auth{Domain: "www.workbuddy.ai"}); got != "WorkBuddy/6.0.0 WorkBuddy/6.0.0 CLI/2.181.0" {
 		t.Errorf("defaultWorkBuddyUAFor(global, v6) = %q", got)
 	}
-	// ua_style=cli：global 三段式（平台段 WorkBuddy AI），CLI 段用 cliVersion。
 	c3 := &Client{UAStyle: "cli", ClientVersion: "6.0.0", CliVersion: "9.9.9"}
-	if got := c3.defaultWorkBuddyUAFor(&auth.Auth{Domain: "www.workbuddy.ai"}); got != "WorkBuddy/6.0.0 WorkBuddy AI/6.0.0 CLI/9.9.9" {
+	if got := c3.defaultWorkBuddyUAFor(&auth.Auth{Domain: "www.workbuddy.ai"}); got != "WorkBuddy/6.0.0 WorkBuddy/6.0.0 CLI/9.9.9" {
 		t.Errorf("defaultWorkBuddyUAFor(global, cli) = %q", got)
 	}
-	// legacyCLIUA 与 ua_style 无关：/v3/config 的 UA 门禁只认三段式。
-	c4 := &Client{ClientVersion: "6.0.0", CliVersion: "9.9.9"} // 默认 desktop
+	c4 := &Client{ClientVersion: "6.0.0", CliVersion: "9.9.9"}
 	if got := c4.legacyCLIUA(&auth.Auth{}); got != "WorkBuddy/6.0.0 WorkBuddy/6.0.0 CLI/9.9.9" {
 		t.Errorf("legacyCLIUA(cn) = %q", got)
 	}
-	if got := c4.legacyCLIUA(&auth.Auth{Domain: "www.workbuddy.ai"}); got != "WorkBuddy/6.0.0 WorkBuddy AI/6.0.0 CLI/9.9.9" {
+	if got := c4.legacyCLIUA(&auth.Auth{Domain: "www.workbuddy.ai"}); got != "WorkBuddy/6.0.0 WorkBuddy/6.0.0 CLI/9.9.9" {
 		t.Errorf("legacyCLIUA(global) = %q", got)
 	}
 }
