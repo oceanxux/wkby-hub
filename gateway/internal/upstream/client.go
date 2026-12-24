@@ -348,6 +348,7 @@ const softRateResetPatternEN = `(?i)reset at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2
 // 预编译先例保持一致。regexp 并发安全（匹配只读），无需额外锁。
 var (
 	reModelRateLimit  = regexp.MustCompile(`"code"\s*:\s*"?` + modelRateLimitCode + `"?`)
+	reModelBusy       = regexp.MustCompile(`"code"\s*:\s*"?14003"?`)
 	reSoftRateResetCN = regexp.MustCompile(softRateResetPatternCN)
 	reSoftRateResetEN = regexp.MustCompile(softRateResetPatternEN)
 )
@@ -360,6 +361,12 @@ const softRateTimeLayout = "2006-01-02 15:04:05"
 func IsModelRateLimit(body string) bool {
 	// `"code":6004` / `"code": 6004` / `"code":"6004"` 均可命中（JSON 空格容差）。
 	return reModelRateLimit.MatchString(body)
+}
+
+// IsModelBusy 报告 429 body 是否为上游「模型繁忙 / 算力饱和」（业务 code 14003）。
+// 该错误只针对当前繁忙模型做短冷却（默认 30s），不应把整个账号拉进 10 分钟全局冷却。
+func IsModelBusy(body string) bool {
+	return reModelBusy.MatchString(body)
 }
 
 // modelBlockCode 明确指向「该后端无此模型」的业务 code（reference converter.MODEL_NOT_SERVABLE_CODES）。

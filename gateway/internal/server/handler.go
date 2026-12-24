@@ -1385,7 +1385,21 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 				h.cfg.Pool.CooldownSoftForModel(uid, h.cfg.SoftCooldown, resetAt, model, "6004 model rate limit")
 				return
 			}
+			if upstream.IsModelBusy(body) && model != "" {
+				h.cfg.Pool.CooldownSoftForModel(uid, h.cfg.SoftCooldown, resetAt, model, "14003 model busy")
+				return
+			}
 			h.cfg.Pool.CooldownSoftRate(uid, h.cfg.SoftCooldown, resetAt, "429 rate limit")
+			return
+		}
+		// 14003「模型繁忙」是模型级瞬时算力饱和（无重置墙钟）：只对当前模型做 30s 短冷却，
+		// 不污染账号级 until/softStreak，切其他模型立即可用。
+		if upstream.IsModelBusy(body) && model != "" {
+			busyDur := 30 * time.Second
+			if uerr != nil && uerr.RetryAfter > 0 && uerr.RetryAfter < 5*time.Minute {
+				busyDur = uerr.RetryAfter
+			}
+			h.cfg.Pool.CooldownSoftForModel(uid, h.cfg.SoftCooldown, time.Now().Add(busyDur), model, "14003 model busy")
 			return
 		}
 		// P1-2：body 无重置文案但带 Retry-After 头 → 冷却到该时刻（不做指数堆加，
