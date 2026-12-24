@@ -529,17 +529,46 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
 			out = append(out, oc)
 			continue
 		}
-		// D4 门控：realm=global 账号无签到体系/任务中心，直接跳过（不发起任何上游调用，避免风控）。
-		// 经 auth.Realm() 统一判定：逃生门（global.enabled=false）下 global 账号被降级为 cn、
-		// 按 CN 处理——这是 D5 逃生门的刻意语义（纯 CN 部署锁死一切 global），与引用处一致。
+		// 国际版签到：先只读查活动状态，仅在 active 且当天未签时才发签到写请求
+		// （官方未开放活动时国际版盲签恒吃 400 code=10001，平白多一次写请求风控面）。
+		// 查询失败直接不签；随后照常只读刷新余额保证选号权重正常（issue #228）。
 		if a.IsGlobal() {
-			oc.Status, oc.Detail = CheckinSkipped, "global"
-			skipN++
-			// 签到仍然跳过（global 没有签到体系），但**只读**余额必须刷新：
-			// 否则 pool 里的 credits 恒 0，weightOf 的「余额 / 快过期」两个
-			// 因子对 global 完全失效，选号退化成纯轮询（issue #228）。
-			// UserResourceDetailed 只调 billing/meter 只读接口，不碰签到，
-			// 风控语义与 D4 门控一致。
+			if a.EnterpriseID != "" {
+				oc.Status, oc.Detail = CheckinSkipped, "enterprise"
+				skipN++
+			} else {
+				if !pace() {
+					return out, ctx.Err()
+				}
+				act, err := s.cfg.Upstream.GetCheckinActivityStatus(a)
+				switch {
+				case err != nil:
+					oc.Status, oc.Detail = CheckinSkipped, "checkin status: "+err.Error()
+					skipN++
+					log.Printf("WARN: checkin(global) %s: 活动状态查询失败（不盲签）: %v", logfmt.Label(st.UID, st.Nickname), err)
+				case !act.Active:
+					oc.Status, oc.Detail = CheckinSkipped, "global activity inactive"
+					skipN++
+				case act.TodayCheckedIn:
+					oc.Status = CheckinAlready
+					alreadyN++
+				default:
+					if err := s.dailyCheckinWithRetry(ctx, a, logfmt.Label(st.UID, st.Nickname)); err != nil {
+						if upstream.IsAlreadyCheckin(err) {
+							oc.Status = CheckinAlready
+							alreadyN++
+						} else {
+							oc.Status = CheckinFail
+							oc.Detail = err.Error()
+							failCheckinN++
+							log.Printf("checkin(global) %s: %v", logfmt.Label(st.UID, st.Nickname), err)
+						}
+					} else {
+						oc.Status = CheckinOK
+						okN++
+					}
+				}
+			}
 			if !pace() {
 				return out, ctx.Err()
 			}

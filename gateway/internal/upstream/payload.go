@@ -99,6 +99,10 @@ func PrepareBodyOptWithEffortsAndDefault(src []byte, sanitize bool, efforts map[
 			sanitizeTools(tools)
 		}
 	}
+	// 空 text 段补单个空格（防 11151）：放在 sanitize 之后，防止净化洗掉指纹后留下空串。
+	if msgs, ok := obj["messages"].([]any); ok {
+		guardEmptyTextParts(msgs)
+	}
 	out, err := json.Marshal(obj)
 	if err != nil {
 		return src

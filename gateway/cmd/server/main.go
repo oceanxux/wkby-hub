@@ -92,6 +92,12 @@ func main() {
 	if cfg.Upstream.HTTP2 {
 		log.Printf("出站 HTTP/2 已启用（upstream.http2=true）——请确认 SSE 长流与代理线路可用")
 	}
+	if err := upstream.SetTLSFingerprint(cfg.Upstream.TLSFingerprint); err != nil {
+		log.Fatalf("设置 upstream.tls_fingerprint 失败: %v", err)
+	}
+	if !cfg.Upstream.HTTP2 && cfg.Upstream.TLSFingerprint != "go" {
+		log.Printf("出站 TLS 指纹已对齐官方 Node/OpenSSL（upstream.tls_fingerprint=node，含请求头顺序重排）")
+	}
 	// 思考通道兜底（issue #135）：默认开启；显式关掉时打一行日志，免得"为什么
 	// 只看 content 的客户端又空了"变成悬案。
 	upstream.ConfigureReasoningFallback(cfg.ReasoningAsContent == nil || *cfg.ReasoningAsContent)
@@ -203,6 +209,7 @@ func main() {
 	up.ChatBaseGlobal = cfg.Global.ChatBase
 	up.BillingBaseGlobal = cfg.Global.BillingBase
 	up.GlobalEnabled = cfg.Global.Enabled
+	up.ConfigureConnPool(cfg.Upstream.ConnPoolPerCredential == nil || *cfg.Upstream.ConnPoolPerCredential, 512, 30*time.Minute)
 
 	// The private deployment identity makes the daily random offsets stable
 	// across restarts, and independent of other deployments. Never log the seed.
@@ -284,6 +291,7 @@ func main() {
 		PromptText:               cfg.PromptText,
 		// global realm 开关（handler 侧第三道闸：modelList 据此决定是否列 global 名单）。
 		GlobalEnabled: cfg.Global.Enabled,
+		HeadKeepalive: cfg.HeadKeepaliveDur,
 		// 运维管理端点开关（config admin.enabled，默认 false）。
 		AdminEnabled: cfg.Admin.Enabled,
 	})

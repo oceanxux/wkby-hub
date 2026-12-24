@@ -28,6 +28,10 @@ func TestGlobalAccountsSkipCheckinTravel(t *testing.T) {
 		calls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		// 只读余额查询要成功，避免 404 触发 /v2 → fallback 的第二次请求。
+		if strings.Contains(r.URL.Path, "checkin-activity-status") {
+			_, _ = io.WriteString(w, `{"code":0,"data":{"active":false}}`)
+			return
+		}
 		_, _ = io.WriteString(w, `{"Response":{"Data":{"Accounts":[{"CapacityRemain":100}]}}}`)
 	}))
 	defer srv.Close()
@@ -39,13 +43,12 @@ func TestGlobalAccountsSkipCheckinTravel(t *testing.T) {
 	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, BillingBaseGlobal: srv.URL, GlobalEnabled: true}
 	s := New(Config{Pool: p, Upstream: up})
 
-	// 签到/旅行循环：global 账号不签到、不旅行，但会做**一次只读余额查询**
-	// （issue #228：否则 pool credits 恒 0，权重里的余额因子失效）。
+	// global 账号先查活动状态（active=false 不发签到写请求）+ 一次只读余额查询，不旅行。
 	s.CheckinAll()
 	s.RunTravelNow()
 
-	if n := calls.Load(); n != 1 {
-		t.Errorf("global account checkin/travel upstream calls=%d want 1（仅只读余额查询）", n)
+	if n := calls.Load(); n != 2 {
+		t.Errorf("global account checkin/travel upstream calls=%d want 2（只读状态 + 只读余额，零签到写请求）", n)
 	}
 }
 
@@ -60,6 +63,10 @@ func TestGlobalAccountSkippedListedWithStatus(t *testing.T) {
 		calls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		// 只读余额查询要成功，避免 404 触发 /v2 → fallback 的第二次请求。
+		if strings.Contains(r.URL.Path, "checkin-activity-status") {
+			_, _ = io.WriteString(w, `{"code":0,"data":{"active":false}}`)
+			return
+		}
 		_, _ = io.WriteString(w, `{"Response":{"Data":{"Accounts":[{"CapacityRemain":100}]}}}`)
 	}))
 	defer srv.Close()
@@ -80,11 +87,11 @@ func TestGlobalAccountSkippedListedWithStatus(t *testing.T) {
 	if out[0].Status != CheckinSkipped {
 		t.Errorf("status=%q want skipped（global 门控回执）", out[0].Status)
 	}
-	if out[0].Detail != "global" {
-		t.Errorf("detail=%q want global", out[0].Detail)
+	if out[0].Detail != "global activity inactive" {
+		t.Errorf("detail=%q want global activity inactive", out[0].Detail)
 	}
-	if calls.Load() != 1 {
-		t.Errorf("upstream calls=%d want 1（仅只读余额查询）", calls.Load())
+	if calls.Load() != 2 {
+		t.Errorf("upstream calls=%d want 2（只读状态 + 只读余额）", calls.Load())
 	}
 }
 
@@ -263,5 +270,51 @@ func TestRunKeepaliveStillRefreshesGlobal(t *testing.T) {
 	}
 	if a.AccessToken != "new" {
 		t.Errorf("global token 未刷新: %s", a.AccessToken)
+	}
+}
+
+// TestGlobalCheckinActivityStates 覆盖 P2-3 验收四态中的其余三态：今日已签跳过、活动开启未签执行签到、查询失败不盲签。
+func TestGlobalCheckinActivityStates(t *testing.T) {
+	fastTravel(t)
+	cases := []struct {
+		name      string
+		statusRes string
+		status500 bool
+		wantSign  bool
+	}{
+		{"already checked in today", `{"code":0,"data":{"active":true,"today_checked_in":true}}`, false, false},
+		{"active and not checked in -> sign", `{"code":0,"data":{"active":true,"today_checked_in":false}}`, false, true},
+		{"status query fails -> no blind sign", `{"code":500,"msg":"boom"}`, true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var signHits int
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case strings.Contains(r.URL.Path, "checkin-activity-status"):
+					if tc.status500 {
+						w.WriteHeader(500)
+					}
+					_, _ = io.WriteString(w, tc.statusRes)
+				case strings.Contains(r.URL.Path, "daily-checkin"):
+					signHits++
+					_, _ = io.WriteString(w, `{"code":0,"data":{}}`)
+				default: // 余额查询
+					_, _ = io.WriteString(w, `{"Response":{"Data":{"Accounts":[{"CapacityRemain":100}]}}}`)
+				}
+			}))
+			defer srv.Close()
+			p := pool.New("")
+			p.Add(&auth.Auth{UID: "g1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999, Domain: "www.workbuddy.ai"})
+			up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, BillingBaseGlobal: srv.URL, GlobalEnabled: true}
+			s := New(Config{Pool: p, Upstream: up})
+			if _, err := s.CheckinAll(); err != nil {
+				t.Fatal(err)
+			}
+			if (signHits > 0) != tc.wantSign {
+				t.Fatalf("signHits=%d wantSign=%v", signHits, tc.wantSign)
+			}
+		})
 	}
 }

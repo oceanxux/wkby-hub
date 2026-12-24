@@ -848,3 +848,43 @@ func TestReasoningAsContentDefaultAndOverride(t *testing.T) {
 		t.Fatalf("环境变量 0 应关闭，实际 %v", c.ReasoningAsContent)
 	}
 }
+
+func TestTLSFingerprintAndHeadKeepaliveConfig(t *testing.T) {
+	c, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Upstream.TLSFingerprint != "node" || c.HeadKeepaliveDur != 1500*1000*1000 {
+		t.Fatalf("默认指纹/心跳异常: fp=%q hb=%v", c.Upstream.TLSFingerprint, c.HeadKeepaliveDur)
+	}
+	dir := t.TempDir()
+	fp := filepath.Join(dir, "c.json")
+	if err := os.WriteFile(fp, []byte(`{"upstream":{"tls_fingerprint":"GO","head_keepalive":"0"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err = Load(fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Upstream.TLSFingerprint != "go" || c.HeadKeepaliveDur != 0 {
+		t.Fatalf("显式配置未生效: fp=%q hb=%v", c.Upstream.TLSFingerprint, c.HeadKeepaliveDur)
+	}
+	if err := os.WriteFile(fp, []byte(`{"upstream":{"tls_fingerprint":"chrome"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(fp); err == nil {
+		t.Fatal("非法 tls_fingerprint 应报错")
+	}
+	t.Setenv("WB2A_TLS_FINGERPRINT", "node")
+	t.Setenv("WB2A_HEAD_KEEPALIVE", "3s")
+	if err := os.WriteFile(fp, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err = Load(fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Upstream.TLSFingerprint != "node" || c.HeadKeepaliveDur != 3*1000*1000*1000 {
+		t.Fatalf("环境变量未生效: fp=%q hb=%v", c.Upstream.TLSFingerprint, c.HeadKeepaliveDur)
+	}
+}

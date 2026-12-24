@@ -783,6 +783,9 @@ type Client struct {
 	OnRefreshSuccess   func(uid string)
 	HTTP               *http.Client
 
+	// connPools 按账号凭据隔离的出站连接池（见 connpool.go）。
+	connPools *credPools
+
 	// ChatHTTP 聊天 SSE 专用 client：无总时长上限（Timeout=0），首字节由
 	// Transport.ResponseHeaderTimeout 约束，流中空闲由 IdleTimeout 约束。
 	// 与 HTTP 共享同一个 *http.Transport 实例，连接池不重复。
@@ -916,6 +919,7 @@ func New() *Client {
 		ChatHTTP:             &http.Client{Timeout: 0, Transport: tr}, // 无总时长；首字节由 ResponseHeaderTimeout 管
 		SanitizeFingerprints: true,
 		GzipBody:             true,
+		connPools:            newCredPools(true),
 		ChatBaseCN:           "https://copilot.tencent.com",
 		BillingBaseCN:        "https://www.codebuddy.cn",
 	}
@@ -935,6 +939,17 @@ func (c *Client) chatHTTP() *http.Client {
 // 绑了线路 → 换成按线路缓存的 Transport（连接池分开，出口不串）。
 // 线路名未知 → 返回 error，**不静默直连**：静默直连等于「以为隔离了其实没有」。
 func (c *Client) clientFor(a *auth.Auth, chat bool) (*http.Client, error) {
+	base, err := c.baseClientFor(a, chat)
+	if err != nil || base == nil {
+		return base, err
+	}
+	if c.connPools != nil {
+		return c.connPools.poolForClient(base, a), nil
+	}
+	return base, nil
+}
+
+func (c *Client) baseClientFor(a *auth.Auth, chat bool) (*http.Client, error) {
 	name := ""
 	if a != nil {
 		name = strings.TrimSpace(a.ProxyName)
@@ -957,13 +972,19 @@ func (c *Client) clientFor(a *auth.Auth, chat bool) (*http.Client, error) {
 		return nil, fmt.Errorf("账号 %s出口线路不可用：%w", label, err)
 	}
 	if chat {
-		// 聊天无总时长（SSE 长流），首字节由 Transport 的 ResponseHeaderTimeout 管
 		return &http.Client{Timeout: 0, Transport: tr}, nil
 	}
 	return &http.Client{Timeout: 120 * time.Second, Transport: tr}, nil
 }
 
-// chatHTTPFor 聊天用 client（按账号线路）。
+func (c *Client) clientHTTPDo(a *auth.Auth, req *http.Request) (*http.Response, error) {
+	client, err := c.clientFor(a, false)
+	if err != nil {
+		return nil, err
+	}
+	return client.Do(req)
+}
+
 func (c *Client) chatHTTPFor(a *auth.Auth) (*http.Client, error) {
 	return c.clientFor(a, true)
 }
@@ -1464,6 +1485,17 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 	if c.globalOn(a) {
 		prepared = ensureConsoleSystem(prepared)
 	}
+	// 11153 抢救：已确认需要「工具结果与用户消息间插空 assistant」的模型直接先修。
+	var mm struct {
+		Model string `json:"model"`
+	}
+	_ = json.Unmarshal(body, &mm)
+	modelName := mm.Model
+	if AfterToolsRemembered(modelName) {
+		if fixed, ok := ReplyAfterTools(prepared); ok {
+			prepared = fixed
+		}
+	}
 	// reqCtx 的 cancel 在每个出口显式调用（Do 失败 / ≥400 / 成功分支移交 monitorBody），
 	// 循环本身各分支必 return——无循环尾兜底代码（此前外层 var cancel 从未赋值 + 尾部
 	// 不可达 cancel() 是潜伏 nil-panic，已删；chatPaths 恒非空由构造保证）。
@@ -1480,6 +1512,8 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 	outBody, contentEncoding := c.outboundBody(prepared)
 	// gzipRetried 防止「压缩版失败 → 未压缩重试」再次进入同一分支。
 	gzipRetried := false
+	// afterToolsRetried 11153 请求级抢救只重试一次（不罚号、不占换号预算）。
+	afterToolsRetried := false
 	// channelRetried 渠道校验命中且已无备用路径时，允许**原样重发一次**
 	// （issue #296：上游报文明确写着「请求被拦截，请重新发送」，说明它期望
 	// 客户端重试；灰度校验有概率性，同一请求重发一次常能通过）。
@@ -1537,6 +1571,18 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 					logfmt.Label(a.UID, a.Nickname), resp.StatusCode)
 				i-- // 同一路径再来一次（经典索引循环，range 里改 i 无效）
 				continue
+			}
+			// 11153「must end with a user message」：在最后一个 tool 与尾部 user 间插空 assistant 原地重试一次。
+			if IsAfterToolsRefused(string(raw)) && !afterToolsRetried {
+				if fixed, ok := ReplyAfterTools(prepared); ok {
+					afterToolsRetried = true
+					RememberAfterTools(modelName)
+					prepared = fixed
+					outBody, contentEncoding = c.outboundBody(prepared)
+					log.Printf("WARN: [upstream] chat_stream acct=%s: 11153 after-tools rejected, inserted empty assistant and retrying", logfmt.Label(a.UID, a.Nickname))
+					i--
+					continue
+				}
 			}
 			kind := Classify(resp.StatusCode, string(raw))
 			log.Printf("WARN: [upstream] chat_stream acct=%s: upstream %d %s body=%s",
@@ -2353,4 +2399,33 @@ func IsAlreadyCheckin(err error) bool {
 
 func truncate(s string, n int) string {
 	return logfmt.Truncate(s, n)
+}
+
+// CheckinActivity 签到活动状态（只解析关键字段）。
+type CheckinActivity struct {
+	Active         bool  `json:"active"`
+	TodayCheckedIn bool  `json:"today_checked_in"`
+	StreakDays     int64 `json:"streak_days"`
+	DailyCredit    int64 `json:"daily_credit"`
+}
+
+// checkinActivityPaths global 按 checkinMeterPaths 惯例优先 /v2 再回落无前缀（与已实测的 daily-checkin 路径口径一致）。
+func (c *Client) checkinActivityPaths(a *auth.Auth) []string {
+	if c.globalOn(a) {
+		return []string{"/v2/billing/meter/checkin-activity-status", "/billing/meter/checkin-activity-status"}
+	}
+	return []string{"/v2/billing/meter/checkin-activity-status"}
+}
+
+// GetCheckinActivityStatus 只读查询签到活动状态；失败只返回错误，不触发任何签到写请求。
+func (c *Client) GetCheckinActivityStatus(a *auth.Auth) (CheckinActivity, error) {
+	data, err := c.billingMeterJSON(a, c.checkinActivityPaths(a), http.MethodPost, map[string]any{})
+	if err != nil {
+		return CheckinActivity{}, err
+	}
+	var st CheckinActivity
+	if err := json.Unmarshal(data, &st); err != nil {
+		return CheckinActivity{}, err
+	}
+	return st, nil
 }

@@ -84,6 +84,13 @@ type Config struct {
 		HeaderTimeoutSeconds int `json:"header_timeout_seconds"`
 		// IdleTimeoutSeconds 聊天 SSE 流中空闲上限（活跃吐数据续命不掐）；<=0 回落默认 300。
 		IdleTimeoutSeconds int `json:"idle_timeout_seconds"`
+		// TLSFingerprint 出站 ClientHello 指纹："node"（默认，uTLS 复刻官方 Node/OpenSSL）或 "go"（原生回滚）。
+		TLSFingerprint string `json:"tls_fingerprint"`
+		// HeadKeepalive 首帧心跳间隔（Go duration 字符串，如 "1.5s"；"0" 或空 = 关闭）。
+		// 上游已回 200 但首个 data 帧未到的空窗里向客户端补 SSE 注释帧。
+		HeadKeepalive string `json:"head_keepalive"`
+		// ConnPoolPerCredential 按账号凭据隔离出站连接池（默认 true），避免多号复用同一条 TLS 连接。
+		ConnPoolPerCredential *bool `json:"conn_pool_per_credential"`
 		// UserAgent 出站 User-Agent 显式覆盖（非空时全路径生效，优先于 ua_style）。
 		// 全部出站请求生效：chat/refresh/checkin/balance/report/travel/FetchModels。
 		// issue #42 深挖：官网「使用端」列基于出站请求 UA 的服务端归因，官方 WorkBuddy
@@ -221,6 +228,8 @@ type Config struct {
 	ExpiringSoonDur             time.Duration `json:"-"`
 	// CostExploreIntervalDur 解析后的 costTier 探索窗口（issue #136）；0 = 关停。
 	CostExploreIntervalDur time.Duration `json:"-"`
+	// HeadKeepaliveDur 解析后的首帧心跳间隔；0 = 关闭。
+	HeadKeepaliveDur time.Duration `json:"-"`
 }
 
 // Default 默认配置。
@@ -252,6 +261,8 @@ func Default() *Config {
 	// 大请求体压缩默认开：省的是本机出口带宽（issue #297 实测 1Mbps 出口下 3MB 差 20s+）。
 	c.Upstream.GzipBody = true
 	c.Upstream.DeviceHeaders = "hub"
+	c.Upstream.TLSFingerprint = "node"
+	c.Upstream.HeadKeepalive = "1.5s"
 	c.Features.SanitizeBlacklistFingerprints = true
 	reasoningFallback := true
 	c.ReasoningAsContent = &reasoningFallback
@@ -383,6 +394,17 @@ func applyEnv(c *Config) {
 	}
 	if v := strings.TrimSpace(os.Getenv("WB2A_DEVICE_HEADERS")); v != "" {
 		c.Upstream.DeviceHeaders = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WB2A_TLS_FINGERPRINT")); v != "" {
+		c.Upstream.TLSFingerprint = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WB2A_HEAD_KEEPALIVE")); v != "" {
+		c.Upstream.HeadKeepalive = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WB2A_CONN_POOL_PER_CREDENTIAL")); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			c.Upstream.ConnPoolPerCredential = &b
+		}
 	}
 	if v := os.Getenv("WB2A_SANITIZE_FINGERPRINTS"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
@@ -570,6 +592,30 @@ func (c *Config) normalize() error {
 	}
 	if c.Upstream.IdleTimeoutSeconds <= 0 {
 		c.Upstream.IdleTimeoutSeconds = 300
+	}
+	fp := strings.ToLower(strings.TrimSpace(c.Upstream.TLSFingerprint))
+	if fp == "" {
+		fp = "node"
+	}
+	if fp != "node" && fp != "go" {
+		return fmt.Errorf("upstream.tls_fingerprint: %q 不是合法值（node / go）", c.Upstream.TLSFingerprint)
+	}
+	c.Upstream.TLSFingerprint = fp
+	switch hk := strings.TrimSpace(c.Upstream.HeadKeepalive); hk {
+	case "", "0", "off":
+		c.HeadKeepaliveDur = 0
+		c.Upstream.HeadKeepalive = "0"
+	default:
+		d, err := time.ParseDuration(hk)
+		if err != nil || d < 0 {
+			return fmt.Errorf("upstream.head_keepalive: %q 不是合法的非负时长", c.Upstream.HeadKeepalive)
+		}
+		c.HeadKeepaliveDur = d
+		c.Upstream.HeadKeepalive = hk
+	}
+	if c.Upstream.ConnPoolPerCredential == nil {
+		on := true
+		c.Upstream.ConnPoolPerCredential = &on
 	}
 	// UA 形态（issue #497）：缺省/desktop = 官方桌面端单段式；cli = 旧三段式。
 	// 与 prompt.mode 同样采用 fail-fast：拼错的值不静默回落，避免用户以为切到了

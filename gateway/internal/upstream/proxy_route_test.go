@@ -95,10 +95,17 @@ func TestClientForUsesAccountRoute(t *testing.T) {
 
 	c := New()
 	// 没绑线路 → 复用原 client（行为一字不变）
+	// 开启凭据分池时不同 UID 不复用 Transport；关闭开关后回落共享 client。
 	plain, err := c.clientFor(&auth.Auth{UID: "u1"}, false)
-	if err != nil || plain != c.HTTP {
-		t.Fatalf("未绑线路应沿用共享 client：%v", err)
+	if err != nil || plain.Transport == c.HTTP.Transport {
+		t.Fatalf("开启分池后未绑线路应按凭据派生独立 Transport：%v", err)
 	}
+	c.ConfigureConnPool(false, 0, 0)
+	plainOff, err := c.clientFor(&auth.Auth{UID: "u1"}, false)
+	if err != nil || plainOff != c.HTTP {
+		t.Fatalf("关闭分池后未绑线路应沿用共享 client：%v", err)
+	}
+	c.ConfigureConnPool(true, 0, 0)
 	// 绑了线路 → 换 Transport，且代理指向该线路
 	bound, err := c.clientFor(&auth.Auth{UID: "u2", ProxyName: "route-a"}, false)
 	if err != nil {

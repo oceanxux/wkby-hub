@@ -6,8 +6,10 @@
 package upstream
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
+	utls "github.com/refraction-networking/utls"
 	"net"
 	"net/http"
 	"net/url"
@@ -90,6 +92,38 @@ func ConfigureHTTP2(on bool) {
 	http2Enabled.Store(on)
 }
 
+// tlsFingerprintMode 出站 ClientHello 指纹档位："node"（默认，uTLS 复刻官方）或 "go"（原生回滚）。
+var tlsFingerprintMode atomic.Value
+
+func currentTLSFingerprint() string {
+	if v, ok := tlsFingerprintMode.Load().(string); ok && v != "" {
+		return v
+	}
+	return TLSFingerprintNode
+}
+
+// SetTLSFingerprint 设置出站 ClientHello 指纹档位（"node" / "go"），供 main 启动时调用。
+func SetTLSFingerprint(fp string) error {
+	norm, err := validateTLSFingerprint(fp)
+	if err != nil {
+		return err
+	}
+	tlsFingerprintMode.Store(norm)
+	return nil
+}
+
+// applyCustomTLSDialer 在非 h2 模式下挂上 uTLS + 请求头顺序重排拨号闭包。
+// 动态读取 tr.TLSClientConfig（测试注入 InsecureSkipVerify 或代理隧道场景可生效）。
+func applyCustomTLSDialer(tr *http.Transport, dialer *net.Dialer) {
+	if http2Enabled.Load() {
+		// 官方 Node 指纹不带 ALPN，与 HTTP/2 互斥；开启 h2 时交回标准库握手。
+		return
+	}
+	tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return newTLSDialer(dialer, tr.TLSClientConfig, currentTLSFingerprint())(ctx, network, addr)
+	}
+}
+
 func newTransport() *http.Transport {
 	dialer := newDialer()
 	tr := &http.Transport{
@@ -116,6 +150,7 @@ func newTransport() *http.Transport {
 		// nil 表示「让标准库注入默认 h2 映射」（kongjianguan 实测：设
 		// ForceAttemptHTTP2=false 后日志仍报 h2 timeout，正是这个陷阱）。
 		tr.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
+		applyCustomTLSDialer(tr, dialer)
 	}
 	return tr
 }
@@ -253,7 +288,15 @@ func TransportFor(name string) (*http.Transport, error) {
 		// DialContext 完成 SOCKS5 握手；TLS 的 SNI/证书校验仍由
 		// http.Transport 用原始域名完成。
 		tr.Proxy = nil
-		tr.DialContext = newLocalSocks5Dialer(u)
+		s5dial := newLocalSocks5Dialer(u)
+		tr.DialContext = s5dial
+		// https 目标优先走 DialTLSContext：底层 TCP 必须经同一个 SOCKS5 隧道建立，
+		// 同时复用 uTLS 指纹与头序重排（http2 开启时 s5dial 只换 DialContext、不碰 TLS）。
+		if !http2Enabled.Load() {
+			tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return newTLSOverDialer(s5dial, tr.TLSClientConfig, currentTLSFingerprint())(ctx, network, addr)
+			}
+		}
 	} else {
 		// socks5h:// 与 http/https 继续交给标准库处理（socks5h 在标准库里
 		// 只认 socks5 这个 scheme 名，这里只改副本，不影响缓存/展示）。
@@ -300,4 +343,68 @@ func roundTripCloseIdle(rt http.RoundTripper) {
 	if ci, ok := rt.(closeIdler); ok {
 		ci.CloseIdleConnections()
 	}
+}
+
+// newTLSDialer 构造出站 TLS 拨号函数：TCP →（可选指纹复刻）TLS 握手 → 头序包装。
+// 注意：设置了 DialTLSContext 后 Transport 的 TLSHandshakeTimeout 不再生效，由本函数自行保证。
+// newTLSDialer 构造直连出站 TLS 拨号函数：TCP →（可选指纹复刻）TLS 握手 → 头序包装。
+func newTLSDialer(d *net.Dialer, cfg *tls.Config, fp string) func(context.Context, string, string) (net.Conn, error) {
+	return newTLSOverDialer(d.DialContext, cfg, fp)
+}
+
+// newTLSOverDialer 在给定的底层 TCP 拨号函数之上做 TLS 握手与头序包装（供直连和本地 SOCKS5 复用）。
+// 注意：设置了 DialTLSContext 后 Transport 的 TLSHandshakeTimeout 不再生效，由本函数自行保证。
+func newTLSOverDialer(dial func(context.Context, string, string) (net.Conn, error), cfg *tls.Config, fp string) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		raw, err := dial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return tlsHandshake(ctx, raw, addr, cfg, fp)
+	}
+}
+
+func tlsHandshake(ctx context.Context, raw net.Conn, addr string, cfg *tls.Config, fp string) (net.Conn, error) {
+	insecure := cfg != nil && cfg.InsecureSkipVerify
+	host, _, splitErr := net.SplitHostPort(addr)
+	if splitErr != nil {
+		host = addr
+	}
+	if cfg != nil && cfg.ServerName != "" {
+		host = cfg.ServerName
+	}
+	hctx, cancel := context.WithTimeout(ctx, tlsHandshakeTimeout)
+	defer cancel()
+
+	if useNodeFingerprint(fp) {
+		uc := utls.UClient(raw, &utls.Config{
+			ServerName:         host,
+			InsecureSkipVerify: insecure,
+			MinVersion:         tls.VersionTLS12,
+		}, utls.HelloCustom)
+		if perr := uc.ApplyPreset(officialHelloSpec()); perr != nil {
+			raw.Close()
+			return nil, fmt.Errorf("tls fingerprint preset: %w", perr)
+		}
+		if herr := uc.HandshakeContext(hctx); herr != nil {
+			raw.Close()
+			return nil, herr
+		}
+		return newHeadOrderConn(uc), nil
+	}
+
+	var tc0 *tls.Config
+	if cfg != nil {
+		tc0 = cfg.Clone()
+	} else {
+		tc0 = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	tc0.ServerName = host
+	tc0.NextProtos = nil
+	tc := tls.Client(raw, tc0)
+	if herr := tc.HandshakeContext(hctx); herr != nil {
+		raw.Close()
+		return nil, herr
+	}
+	return newHeadOrderConn(tc), nil
 }

@@ -55,7 +55,9 @@
     "client_name": "WorkBuddy",
     "passthrough_ip": false,
     "gzip_body": true,
-    "http2": false
+    "http2": false,
+    "tls_fingerprint": "node",
+    "head_keepalive": "1.5s"
   },
   "features": {
     "sanitize_blacklist_fingerprints": true,

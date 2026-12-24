@@ -285,6 +285,17 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 			},
 		},
 	}
+	if s := bodyText; strings.Contains(s, "<think:") || strings.Contains(s, "DSML") {
+		if think, body := SplitThinkTags(s); think != "" {
+			prev, _ := message["reasoning_content"].(string)
+			message["reasoning_content"] = prev + think
+			message["content"] = body
+			bodyText = body
+		}
+		if strings.Contains(bodyText, "DSML") && len(toolOrder) == 0 && finishReason == "stop" {
+			RepairAggregatedResponse(resp, nil, true)
+		}
+	}
 	if usage != nil {
 		// OpenAI 非流式 usage 必含 total_tokens。上游若只发 prompt_tokens +
 		// completion_tokens（部分上游末帧缺 total），网关合成补齐——否则严格按
@@ -593,7 +604,13 @@ func Stream(w http.ResponseWriter, r io.Reader) error {
 // error.gateway_hint。hintFn 为 nil 或返回空串 → 原样透传（零改写）。
 // 空流兜底 error 帧（"empty upstream stream"）不带 hint（网关本地故障形态
 // 未覆盖，不编造）。
-func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string) error {
+func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, opts ...StreamOption) error {
+	var o streamOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-cache")
@@ -601,6 +618,11 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string) 
 	h.Set("X-Accel-Buffering", "no")
 	fl, _ := w.(http.Flusher)
 
+	if o.thinkTag != nil || (o.markup != nil && o.markup.Enabled()) {
+		rc := transformContentStream(r, o.thinkTag, o.markup)
+		defer rc.Close()
+		r = rc
+	}
 	// toolCallState 跨帧记录 delta.tool_calls 的身份字段（按 choice + tool index），
 	// 供逐 chunk 透传时生成/收敛 id、type 与 name（issue #547）。
 	toolCallState := map[streamToolKey]*streamToolState{}
@@ -746,21 +768,59 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string) 
 
 	br := bufio.NewReaderSize(r, 64*1024)
 	validFrames := 0
+	// 首帧心跳：只在尚未写出任何上游内容帧（validFrames==0）的窗口内启用。
+	// 心跳注释写在本协程，辅助协程只负责阻塞读行（一问一答），首帧一到即交还直接读。
+	var hb *headHeartbeat
+	if o.headKeepalive > 0 {
+		hb = newHeadHeartbeat(br, o.headKeepalive)
+		defer hb.stop()
+	}
+	var hbWriteErr error
+	readLine := func() (string, error) {
+		if hb != nil {
+			return hb.readLine(func() {
+				if _, werr := io.WriteString(w, ": keepalive\n\n"); werr != nil {
+					// 客户端在首帧前已断开：记错并让 readLine 尽快返回。
+					hbWriteErr = werr
+					return
+				}
+				if fl != nil {
+					fl.Flush()
+				}
+			}, func() bool { return hbWriteErr != nil })
+			// 若因心跳写失败中止，把上游残留行丢弃并向上返回写错误。
+		}
+		return br.ReadString('\n')
+	}
+	stopHeartbeat := func() {
+		if hb != nil {
+			hb.stop()
+			hb = nil
+		}
+	}
 readLoop:
 	for {
-		line, err := br.ReadString('\n')
+		line, err := readLine()
+		if hbWriteErr != nil {
+			return hbWriteErr
+		}
 		trimmed := strings.TrimRight(line, "\r\n")
 		switch {
 		case strings.HasPrefix(trimmed, "data: [DONE]"):
+			stopHeartbeat()
 			// 上游显式结束：停止读取，DONE 之后的任何数据（含垃圾帧）一律不再透传。
 			// [DONE] 统一在循环结束后写出，保证恰好一个。
 			sawDone = true
 			break readLoop
 		case strings.HasPrefix(trimmed, "data: "):
-			n, werr := writeFrame(strings.TrimPrefix(trimmed, "data: "))
-			validFrames += n
-			if werr != nil {
-				return werr
+			stopHeartbeat()
+			payload := strings.TrimPrefix(trimmed, "data: ")
+			for _, part := range SplitConcatenatedJSON(payload) {
+				n, werr := writeFrame(part)
+				validFrames += n
+				if werr != nil {
+					return werr
+				}
 			}
 		case trimmed != "":
 			// 注释/其他行：原样透传

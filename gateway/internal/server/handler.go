@@ -53,6 +53,9 @@ type Config struct {
 	RedisMode    string
 	SoftCooldown time.Duration // 429/限流文案软冷却基数，默认 600s（连续触发指数退避，封顶 soft_rate_max）
 	RefreshSkew  time.Duration // token 提前刷新窗口，默认 10m
+	// HeadKeepalive 首帧心跳间隔：>0 时在上游已回 200 但首个 data 帧未到的空窗里，
+	// 向客户端补 SSE 注释帧 ": keepalive"；0 = 关闭。见 upstream/headkeepalive.go。
+	HeadKeepalive time.Duration
 
 	// PromptMode "passthrough"（默认，透传客户端原始 system）/ "custom"（网关替换）。
 	PromptMode string
@@ -1143,9 +1146,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// gateway_hint（SSE）：成功状态 200 已开流，中途 error 帧透传时附加
 			// hint 字段（hintFn 惰性求值——正常流零开销，只有真撞到 error 帧才
 			// 组装请求上下文做判定）。
+			allowNames := upstream.ToolNameAllowlist(body)
 			sErr := upstream.StreamHint(w, stats, upstream.FrameHintFunc(func() upstream.HintContext {
 				return h.hintContext(bareModel, reqHasImage)
-			}))
+			}), upstream.WithHeadKeepalive(h.cfg.HeadKeepalive),
+				upstream.WithThinkTag(), upstream.WithMarkupRepair(upstream.NewMarkupRepair(allowNames, true)))
 			if upstream.IsEmptyStreamError(sErr) {
 				// 上游 200 但空流（0 有效帧）：StreamHint 已写 error 帧 + [DONE]
 				// 兜底（HTTP 头已发出只能 200），但这是上游缺陷不是成功——日志/
