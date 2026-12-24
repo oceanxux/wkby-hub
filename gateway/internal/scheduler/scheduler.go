@@ -436,18 +436,20 @@ func (s *Scheduler) runCheckinNow(ctx context.Context) {
 // 把一轮 12 个号摊到 30 秒以上，远低于上游限流窗口。
 // 配置了 account-delay-min/max 的定时遍历会在此基础上再叠加随机抖动（accountGap）。
 // 测试可置 0。
-var checkinAccountDelay = 3 * time.Second
+// 2026-12-17 风控复盘：签到不再只图快。旧值 3s 在几十个号时仍会形成持续
+// 扫描；默认提高到 5s，配置了 account_delay_min/max 时 accountGap 还会在
+// 这个基线上叠加随机抖动。测试仍可按既有方式把本变量临时置 0。
+var checkinAccountDelay = 5 * time.Second
 
 // checkinRetryDelays 签到遇到上游瞬时拒绝时的退避序列（issue #256）。
 //
-// 只对 HTTP 5xx 与业务码 10001 生效；"今天已签到"（同样是 10001）在判定前已按
-// 幂等成功处理，不会走到这里。重试次数 = len(checkinRetryDelays)，全部失败才
-// 记 fail_checkin。测试可置空。
+// 只对 HTTP 5xx 生效；"今天已签到"在判定前已按幂等成功处理，不会走到这里。
+// 重试次数 = len(checkinRetryDelays)，全部失败才记 fail_checkin。测试可置空。
 var checkinRetryDelays = []time.Duration{5 * time.Second, 15 * time.Second, 60 * time.Second}
 
-// checkinRetryable 报告签到错误是否属于上游瞬时拒绝（值得退避重试）。
-// 单号手动签到都能成功而批量偶发失败，说明 10001 在这里表达的是"稍后重试"，
-// 而不是账号或参数问题——这类错误直接记 fail 只能等下一轮定时，白白错过当天。
+// checkinRetryable 报告签到错误是否属于明确的服务端故障（HTTP 5xx）。
+// 2026-12-17 风控复盘：业务码 10001 的「签到失败，请稍后重试」是歧义的软拒绝，
+// 现在只对明确的 5xx 重试，10001 一律如实报失败，避免把一次可疑请求放大成多次。
 func checkinRetryable(err error) bool {
 	var ue *upstream.Error
 	if !errors.As(err, &ue) {
@@ -456,11 +458,11 @@ func checkinRetryable(err error) bool {
 	if ue.Status >= 500 && ue.Status <= 599 {
 		return true
 	}
-	return upstream.CodeOf(ue.Msg) == "10001"
+	return false
 }
 
-// dailyCheckinWithRetry 执行签到，遇到上游瞬时失败（HTTP 5xx / code 10001）
-// 按 checkinRetryDelays 退避重试；ctx 取消立即返回最后一次错误。
+// dailyCheckinWithRetry 执行签到，仅遇到 HTTP 5xx 按 checkinRetryDelays 退避重试；
+// ctx 取消立即返回最后一次错误。业务码 10001 的软拒绝不追打。
 func (s *Scheduler) dailyCheckinWithRetry(ctx context.Context, a *auth.Auth, label string) error {
 	err := s.cfg.Upstream.DailyCheckin(a)
 	for i, delay := range checkinRetryDelays {
@@ -529,59 +531,9 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
 			out = append(out, oc)
 			continue
 		}
-		// 国际版签到：先只读查活动状态，仅在 active 且当天未签时才发签到写请求
-		// （官方未开放活动时国际版盲签恒吃 400 code=10001，平白多一次写请求风控面）。
-		// 查询失败直接不签；随后照常只读刷新余额保证选号权重正常（issue #228）。
-		if a.IsGlobal() {
-			if a.EnterpriseID != "" {
-				oc.Status, oc.Detail = CheckinSkipped, "enterprise"
-				skipN++
-			} else {
-				if !pace() {
-					return out, ctx.Err()
-				}
-				act, err := s.cfg.Upstream.GetCheckinActivityStatus(a)
-				switch {
-				case err != nil:
-					oc.Status, oc.Detail = CheckinSkipped, "checkin status: "+err.Error()
-					skipN++
-					log.Printf("WARN: checkin(global) %s: 活动状态查询失败（不盲签）: %v", logfmt.Label(st.UID, st.Nickname), err)
-				case !act.Active:
-					oc.Status, oc.Detail = CheckinSkipped, "global activity inactive"
-					skipN++
-				case act.TodayCheckedIn:
-					oc.Status = CheckinAlready
-					alreadyN++
-				default:
-					if err := s.dailyCheckinWithRetry(ctx, a, logfmt.Label(st.UID, st.Nickname)); err != nil {
-						if upstream.IsAlreadyCheckin(err) {
-							oc.Status = CheckinAlready
-							alreadyN++
-						} else {
-							oc.Status = CheckinFail
-							oc.Detail = err.Error()
-							failCheckinN++
-							log.Printf("checkin(global) %s: %v", logfmt.Label(st.UID, st.Nickname), err)
-						}
-					} else {
-						oc.Status = CheckinOK
-						okN++
-					}
-				}
-			}
-			if !pace() {
-				return out, ctx.Err()
-			}
-			if remain, buckets, err := s.cfg.Upstream.UserResourceDetailed(a, s.cfg.ExpiringSoonWindow); err != nil {
-				log.Printf("user-resource(global) %s: %v", logfmt.Label(st.UID, st.Nickname), err)
-			} else {
-				s.cfg.Pool.ReenableIfCredits(st.UID, remain)
-				s.cfg.Pool.SetCreditsDetailed(st.UID, remain, buckets.Expiring)
-				oc.Credits = &remain
-			}
-			out = append(out, oc)
-			continue
-		}
+		// 签到对 CN 与 global 都执行（对齐官方 v2.12.10 0082）：
+		// POST /v2/billing/meter/daily-checkin 返回 200 code=0（+25 积分）。
+		// 旅行/开学季/夜猫仍由各自循环按 realm 过滤，不在此处放行。
 		if !pace() {
 			return out, ctx.Err()
 		}

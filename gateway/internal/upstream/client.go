@@ -2148,9 +2148,14 @@ func (c *Client) fetchV3Models(a *auth.Auth) ([]ModelInfo, error) {
 // billingMeterJSON 按 realm 候选路径发 billing/meter 域请求，ErrNotFound 时换下一候选路径
 // （global：/billing/meter/* → /v2/billing/meter/*；cn：单路径 /v2/billing/meter/* 现状）。
 func (c *Client) billingMeterJSON(a *auth.Auth, paths []string, method string, body any) (json.RawMessage, error) {
+	return c.billingMeterJSONWithHeaders(a, paths, method, body, c.BillingHeaders)
+}
+
+func (c *Client) billingMeterJSONWithHeaders(a *auth.Auth, paths []string, method string, body any,
+	setHeaders func(*http.Request, *auth.Auth)) (json.RawMessage, error) {
 	var lastErr error
 	for i, p := range paths {
-		data, err := c.billingJSON(a, method, p, body)
+		data, err := c.billingJSONWithHeaders(a, method, p, body, setHeaders)
 		if err != nil {
 			lastErr = err
 			var ue *Error
@@ -2381,8 +2386,10 @@ func packageRemainUsed(a respAccount) (remain, used, size int64) {
 }
 
 // DailyCheckin 执行每日签到。已签到（业务 code 非 0）也返回错误，调用方按 msg 区分。
+// 国际版与国内版都支持；国际版走 /v2 路径与官方桌面端签到头（CheckinHeaders）。
 func (c *Client) DailyCheckin(a *auth.Auth) error {
-	_, err := c.billingMeterJSON(a, c.checkinMeterPaths(a), http.MethodPost, map[string]any{})
+	_, err := c.billingMeterJSONWithHeaders(a, c.checkinMeterPaths(a), http.MethodPost,
+		map[string]any{}, c.CheckinHeaders)
 	return err
 }
 
@@ -2399,33 +2406,4 @@ func IsAlreadyCheckin(err error) bool {
 
 func truncate(s string, n int) string {
 	return logfmt.Truncate(s, n)
-}
-
-// CheckinActivity 签到活动状态（只解析关键字段）。
-type CheckinActivity struct {
-	Active         bool  `json:"active"`
-	TodayCheckedIn bool  `json:"today_checked_in"`
-	StreakDays     int64 `json:"streak_days"`
-	DailyCredit    int64 `json:"daily_credit"`
-}
-
-// checkinActivityPaths global 按 checkinMeterPaths 惯例优先 /v2 再回落无前缀（与已实测的 daily-checkin 路径口径一致）。
-func (c *Client) checkinActivityPaths(a *auth.Auth) []string {
-	if c.globalOn(a) {
-		return []string{"/v2/billing/meter/checkin-activity-status", "/billing/meter/checkin-activity-status"}
-	}
-	return []string{"/v2/billing/meter/checkin-activity-status"}
-}
-
-// GetCheckinActivityStatus 只读查询签到活动状态；失败只返回错误，不触发任何签到写请求。
-func (c *Client) GetCheckinActivityStatus(a *auth.Auth) (CheckinActivity, error) {
-	data, err := c.billingMeterJSON(a, c.checkinActivityPaths(a), http.MethodPost, map[string]any{})
-	if err != nil {
-		return CheckinActivity{}, err
-	}
-	var st CheckinActivity
-	if err := json.Unmarshal(data, &st); err != nil {
-		return CheckinActivity{}, err
-	}
-	return st, nil
 }

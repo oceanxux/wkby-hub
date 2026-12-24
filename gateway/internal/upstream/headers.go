@@ -22,8 +22,10 @@ const (
 	// defaultCliVersion 出站 UA 中 `CLI/<ver>` 段版本（对齐本地 @genie/agent-cli 2.181.0）。
 	defaultCliVersion = "2.181.0"
 
-	// globalCheckinElectronUA 国际版每日签到端点使用的 Electron UA（对齐本地 WorkBuddy AI 5.12.5 实测抓包）。
-	globalCheckinElectronUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
+	// 官方 WorkBuddy AI 桌面端 5.12.5 国际版签到抓包（2026-12-16）的完整画像。
+	globalCheckinClientVersion   = "5.12.5"
+	globalCheckinChromeVersion   = "138.0.7204.251"
+	globalCheckinElectronVersion = "37.10.3"
 
 	// uaStyleDesktop 官方桌面端 UA 形态（默认）：单段 `WorkBuddy/<ver>`（global
 	// 为平台段 `WorkBuddy AI/<ver>`），与桌面端 5.11.3 的实际请求头一致。
@@ -487,6 +489,46 @@ func (c *Client) BillingHeaders(req *http.Request, a *auth.Auth) {
 	}
 	// 设备风控头：billing 域（report/travel/balance/checkin）同样注入（见 resolveDeviceToken）。
 	c.injectDeviceToken(req, a)
+}
+
+// CheckinHeaders 签到域请求头（对齐官方 v2.12.10 0082/0083）。
+// 国内版沿用 BillingHeaders；国际版按官方 WorkBuddy AI 5.12.5 桌面端抓包构造：
+// 完整桌面 UA + X-Client-Version/Platform/Product + 每次独立的 X-Request-ID（32 位 hex），
+// 不附加 Origin/Referer/X-CodeBuddy-Request。
+func (c *Client) CheckinHeaders(req *http.Request, a *auth.Auth) {
+	if !c.globalOn(a) {
+		c.BillingHeaders(req, a)
+		return
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
+	if a.UID != "" {
+		req.Header.Set("X-User-Id", a.UID)
+	}
+	if a.EnterpriseID != "" {
+		req.Header.Set("X-Enterprise-Id", a.EnterpriseID)
+		req.Header.Set("X-Tenant-Id", a.EnterpriseID)
+	}
+	if d := a.DomainValue(); d != "" {
+		req.Header.Set("X-Domain", d)
+	}
+	ver := globalCheckinClientVersion
+	if c != nil && c.UserAgent != "" {
+		req.Header.Set("User-Agent", c.UserAgent)
+	} else if c.billingUA() != "" {
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/"+
+			ver+" workbuddy-ai/"+ver+" Chrome/"+globalCheckinChromeVersion+" Electron/"+globalCheckinElectronVersion+" Safari/537.36")
+	}
+	req.Header.Set("X-Request-ID", session.NewMessageID())
+	req.Header.Set("X-Client-Version", ver)
+	req.Header.Set("X-Client-Platform", "windows")
+	req.Header.Set("X-Client-Product", "workbuddy-ai")
+	if tok := c.resolveDeviceToken(a); tok != "" {
+		req.Header.Set("X-Device-Token", tok)
+	} else {
+		c.injectAccountStableHeaders(req, a)
+	}
 }
 
 // RefreshHeaders refresh 端点专属头（X-Refresh-Token 只允许出现在这里）。
