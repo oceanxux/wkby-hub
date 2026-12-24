@@ -110,6 +110,9 @@ services:
     "client_name": "WorkBuddy",
     "gzip_body": true,
     "http2": false,
+    "tls_fingerprint": "node",
+    "head_keepalive": "1.5s",
+    "conn_pool_per_credential": true,
     "ua_style": "cli",
     "device_headers": "off"
   },
