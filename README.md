@@ -1,14 +1,3 @@
-# wkby-hub
-
-多架构自托管双服务栈（`gateway` 网关 + `console` 管理面板），原生支持 `linux/amd64` 与 `linux/arm64`，已内置自定义出站协议头对齐，开箱即用。
-
-## 镜像列表（AMD64 & ARM64）
-
-- 网关容器（`wkby-gateway`，监听 `7863`）：`ghcr.io/oceanxux/wkby-hub-gateway:latest`
-- 面板容器（`wkby-console`，监听 `6891 -> 7864`）：`ghcr.io/oceanxux/wkby-hub-console:latest`
-
----
-
 ## 一、Docker Compose 快速部署（直接复制使用）
 
 ### 1. 创建目录
