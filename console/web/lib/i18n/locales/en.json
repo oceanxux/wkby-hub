@@ -1809,7 +1809,7 @@
     "llmDesc": "An OpenAI-compatible endpoint decides whether a diff is a redesign or a new campaign. On failure it falls back to rule-based verdicts, so alerts are not lost.",
     "llmEnable": "Use an LLM for verdicts",
     "llmBaseUrl": "Base URL",
-    "llmBaseUrlHint": "e.g. https://wb.kuruomi.cloud/v1 (/v1 is appended when missing)",
+    "llmBaseUrlHint": "e.g. https://api.example.com/v1 (/v1 is appended when missing)",
     "llmApiKey": "API key",
     "llmModel": "Model",
     "llmTimeout": "Timeout (seconds)",

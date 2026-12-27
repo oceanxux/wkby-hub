@@ -80,7 +80,7 @@
 #
 # 只影响构建期：代价是构建时多拉一次上游镜像（alpine + 静态二进制，十几 MB，
 # 走层缓存后通常很快），最终镜像里只多出那几个脚本与一个配置模板。
-ARG UPSTREAM_IMAGE=ghcr.io/ithtelab/workbuddy2api:latest
+ARG UPSTREAM_IMAGE=ghcr.io/oceanxux/wkby-hub-gateway:latest
 FROM ${UPSTREAM_IMAGE} AS upstream
 
 # ── 前端构建阶段 ─────────────────────────────────────────

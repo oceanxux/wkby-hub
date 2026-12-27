@@ -2,7 +2,7 @@
 
 import {useEffect, useState} from 'react';
 import {useRouter} from 'next/navigation';
-import {ArrowUpRight, Megaphone, Sparkles, Star, X} from 'lucide-react';
+import {Sparkles, X} from 'lucide-react';
 import {Button} from '@/components/ui/button';
 import {
   Dialog,
@@ -14,7 +14,6 @@ import {
 } from '@/components/animate-ui/radix/dialog';
 import {systemApi} from '@/lib/api';
 import {useI18n} from '@/lib/i18n/provider';
-import {RichText} from '@/lib/i18n/rich-text';
 import type {Changelog, ChangelogItem} from '@/lib/types';
 
 /**
@@ -35,11 +34,6 @@ import type {Changelog, ChangelogItem} from '@/lib/types';
  * 声明要滚到底才看得到，底部按钮还会跟着内容跑出视口。
  */
 const SEEN_KEY = 'wb.whats-new.seen';
-
-/** 仓库地址：Star 模块与免责声明链接共用，避免两处各写一份而漂移。 */
-const REPO_URL = 'https://github.com/ithtelab/workbuddy-manager';
-/** 界面上展示的仓库简写（链接文字用，省略协议与末尾斜杠）。 */
-const REPO_PATH = 'github.com/ithtelab/workbuddy-manager';
 
 /** 分类色点（与「设置 → 更新日志」同一套语义色） */
 const SECTION_DOT: Record<string, string> = {
@@ -235,83 +229,7 @@ export function WhatsNewDialog() {
           </div>
         )}
 
-        {/* 窄屏收起重复的致谢长文。横屏等低高度视口只固定两个链接，给正文留出阅读空间。 */}
-        <div className="flex max-h-[40dvh] shrink-0 flex-col gap-2 overflow-y-auto border-t px-3 py-2 sm:px-5 sm:py-3 [@media(max-height:34rem)]:hidden">
-          <div className="flex shrink-0 flex-wrap items-center gap-2 rounded-lg bg-sky-500/[0.08] px-3 py-2">
-            <Star className="size-3.5 shrink-0 fill-sky-500 text-sky-500" />
-            <p className="min-w-0 flex-1 text-[11px] leading-snug text-sky-800 dark:text-sky-200">
-              <span className="font-medium">{t('whatsNew.starTitle')}</span>
-              <span className="hidden sm:inline">
-                <span className="mx-1 opacity-50">·</span>
-                {t('whatsNew.starBody')}
-              </span>
-            </p>
-            {/* Star 落点是仓库主页，不是 stargazers 列表页：GitHub 已把该列表
-                收窄为管理员与协作者可见，其他人（含已登录的普通账号）打开一律 404。
-                Star 按钮本来就在仓库页右上角，落到主页即可点，对谁都有效。 */}
-            <a
-              href={REPO_URL}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex shrink-0 items-center gap-1 rounded-full bg-sky-600 px-2.5 py-1 text-[10.5px] font-medium text-white transition-opacity hover:opacity-90 dark:bg-sky-500"
-            >
-              <Star className="size-2.5 fill-current" />
-              {t('whatsNew.starLink')}
-              <ArrowUpRight className="size-2.5" />
-            </a>
-          </div>
-
-          {/* 使用边界与免责声明：每次升级都重申一次，而不是只在 README 里躺着。
-              文案与 README 首屏一致，避免两处说法漂移。
-
-              窄屏只显示一句摘要 + 全文链接：这段每次内容都一样，在 390px 宽的
-              屏幕上展开会吃掉一半正文区，而正文才是用户这次真正要看的。 */}
-          <div className="flex shrink-0 items-start gap-2.5 rounded-lg bg-amber-500/[0.08] px-3 py-2">
-            <Megaphone className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
-            <p className="min-w-0 flex-1 text-[11px] leading-[1.5] text-amber-800 dark:text-amber-200">
-              <span className="font-medium text-amber-700 dark:text-amber-300">
-                {t('whatsNew.boundaryTitle')}：
-              </span>
-              {/* 窄屏只给一句摘要：这段每次内容都一样，390px 宽时展开会吃掉
-                  一半正文区，而当次更新内容才是用户真正要看的。 */}
-              <span className="sm:hidden">
-                <RichText text={t('whatsNew.boundaryShort')} />
-              </span>
-              <span className="hidden sm:inline">
-                <RichText text={t('whatsNew.boundary')} />
-              </span>{' '}
-              <a
-                href={`${REPO_URL}#使用边界与免责声明`}
-                target="_blank"
-                rel="noreferrer"
-                className="whitespace-nowrap underline underline-offset-2 hover:text-amber-900 dark:hover:text-amber-100"
-              >
-                {t('whatsNew.disclaimerLink')}
-              </a>
-            </p>
-          </div>
-        </div>
-
-        <div className="hidden shrink-0 items-center justify-between gap-3 border-t px-4 py-2 text-xs [@media(max-height:34rem)]:flex">
-          <a href={REPO_URL} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-sky-700 hover:underline dark:text-sky-300">
-            <Star className="size-3.5 shrink-0" />
-            {t('whatsNew.starLink')}
-          </a>
-          <a href={`${REPO_URL}#使用边界与免责声明`} target="_blank" rel="noreferrer" className="text-end text-amber-800 underline underline-offset-2 dark:text-amber-200">
-            {t('whatsNew.disclaimerLink')}
-          </a>
-        </div>
-
         <DialogFooter className="shrink-0 flex-wrap items-center border-t px-3 py-2.5 sm:px-5 sm:py-3">
-          <a
-            href={REPO_URL}
-            target="_blank"
-            rel="noreferrer"
-            className="mr-auto hidden min-w-0 flex-1 items-center gap-1 font-mono text-[10px] text-muted-foreground underline-offset-2 hover:underline sm:inline-flex"
-          >
-            <span className="truncate">{REPO_PATH}</span>
-            <ArrowUpRight className="size-2.5" />
-          </a>
           <Button variant="ghost" size="sm" className="rounded-full" onClick={dismiss}>
             <X className="size-3.5" />
             <span className="sr-only min-[380px]:not-sr-only">{t('common.close')}</span>

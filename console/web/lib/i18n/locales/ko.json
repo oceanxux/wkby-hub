@@ -1779,7 +1779,7 @@
     "llmDesc": "OpenAI 호환 API로 개편인지 새 이벤트인지 판단합니다. 실패하면 규칙 판단으로 대체되어 알림이 누락되지 않습니다.",
     "llmEnable": "LLM으로 차이 판단",
     "llmBaseUrl": "기본 URL",
-    "llmBaseUrlHint": "예: https://wb.kuruomi.cloud/v1 (/v1이 없으면 자동 추가)",
+    "llmBaseUrlHint": "예: https://api.example.com/v1 (/v1이 없으면 자동 추가)",
     "llmApiKey": "API 키",
     "llmModel": "모델",
     "llmTimeout": "제한 시간(초)",

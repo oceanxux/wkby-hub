@@ -1094,7 +1094,7 @@
 ### 新增
 
 - **上游预构建镜像**：发版时会同时发布
-  `ghcr.io/ithtelab/workbuddy2api`（amd64 / arm64），想跑多个上游容器或
+  `ghcr.io/oceanxux/wkby-hub-gateway`（amd64 / arm64），想跑多个上游容器或
   不想本地编译时可以直接拉取，不再需要第三方镜像。
 
 ---
@@ -4509,7 +4509,7 @@
   `www.codebuddy.cn`），且 `chatBase()` / `billingBase()` 不看账号的
   `domain` 字段（该字段只作为 `X-Domain` 请求头发送，是企业标识而非区域标识）。
   需上游先做成按账号/按域选择 base URL，本端再把自实现的登录/签到/余额地址
-  改为可配置。见 [Issue #1](https://github.com/ithtelab/workbuddy-manager/issues/1)
+  改为可配置。见 [Issue #1]()
 
 ## [1.0.11] - 2026-09-13
 
@@ -4870,7 +4870,7 @@
 ---
 ## [1.0.0] - 2026-09-11
 
-首个正式版本：为 [`workbuddy2api`](https://github.com/Sliverkiss/workbuddy2api)
+首个正式版本：为 [`workbuddy2api`]()
 提供完整的 Web 管理控制台与 OpenAI 兼容反代网关。
 
 ### 新增
@@ -4969,6 +4969,6 @@
 
 ## 版本对比
 
-- [v1.0.1 → v1.0.2](https://github.com/ithtelab/workbuddy-manager/compare/v1.0.1...v1.0.2)
-- [v1.0.0 → v1.0.1](https://github.com/ithtelab/workbuddy-manager/compare/v1.0.0...v1.0.1)
-- [全部提交](https://github.com/ithtelab/workbuddy-manager/commits/main)
+- [v1.0.1 → v1.0.2]()
+- [v1.0.0 → v1.0.1]()
+- [全部提交]()

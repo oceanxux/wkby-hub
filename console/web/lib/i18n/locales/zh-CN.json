@@ -1779,7 +1779,7 @@
     "llmDesc": "用 OpenAI 兼容接口判断差异是「改版」还是「有新活动」。失败会自动退化为规则判读，不会漏报。",
     "llmEnable": "用 LLM 判读差异",
     "llmBaseUrl": "接口地址",
-    "llmBaseUrlHint": "例：https://wb.kuruomi.cloud/v1（不带 /v1 时自动补）",
+    "llmBaseUrlHint": "例：https://api.example.com/v1（不带 /v1 时自动补）",
     "llmApiKey": "API Key",
     "llmModel": "模型",
     "llmTimeout": "超时（秒）",

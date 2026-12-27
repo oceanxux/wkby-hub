@@ -646,7 +646,7 @@ export function WatchdogPanel() {
               id="wd-llm-url"
               value={form.llm.base_url}
               disabled={!isAdmin}
-              placeholder="https://wb.kuruomi.cloud/v1"
+              placeholder="https://api.example.com/v1"
               onChange={(e) => patchLlm({base_url: e.target.value})}
             />
             <p className="mt-1 text-xs text-muted-foreground">{t('watchdog.llmBaseUrlHint')}</p>

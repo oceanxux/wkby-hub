@@ -128,7 +128,7 @@ def _default_config() -> dict:
         'allow_private_targets': False,
         'llm': {
             'enabled': False,
-            'base_url': '',      # 例：https://wb.kuruomi.cloud/v1
+            'base_url': '',      # 例：https://api.example.com/v1
             'api_key': '',
             'model': '',
             'timeout_seconds': 60,

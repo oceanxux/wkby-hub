@@ -1779,7 +1779,7 @@
     "llmDesc": "OpenAI 互換 API で「改版か新キャンペーンか」を判定します。失敗時はルール判定に退避するため、通知が落ちることはありません。",
     "llmEnable": "LLM で差分を判定",
     "llmBaseUrl": "ベース URL",
-    "llmBaseUrlHint": "例：https://wb.kuruomi.cloud/v1（/v1 が無ければ自動補完）",
+    "llmBaseUrlHint": "例：https://api.example.com/v1（/v1 が無ければ自動補完）",
     "llmApiKey": "API キー",
     "llmModel": "モデル",
     "llmTimeout": "タイムアウト（秒）",

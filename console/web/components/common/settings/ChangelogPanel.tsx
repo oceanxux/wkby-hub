@@ -1,17 +1,14 @@
 'use client';
 
 import {useEffect, useState} from 'react';
-import {ChevronRight, FileText, Loader2, Package, TriangleAlert} from 'lucide-react';
+import {ChevronRight, FileText, Loader2, TriangleAlert} from 'lucide-react';
 
 import {Badge} from '@/components/ui/badge';
-import {Button} from '@/components/ui/button';
 import {systemApi} from '@/lib/api';
 import {RichText} from '@/lib/i18n/rich-text';
 import {useT} from '@/lib/i18n/provider';
 import {cn} from '@/lib/utils';
 import type {Changelog, ChangelogItem} from '@/lib/types';
-
-const REPO_URL = 'https://github.com/ithtelab/workbuddy-manager/releases';
 
 /** 分类配色，让「安全」「修复」这类一眼可辨 */
 const SECTION_STYLE: Record<string, string> = {
@@ -267,12 +264,6 @@ export function ChangelogPanel() {
             </span>
           )}
         </div>
-        <Button asChild variant="ghost" size="sm" className="h-7 gap-1.5 text-xs">
-          <a href={REPO_URL} target="_blank" rel="noreferrer">
-            <Package className="h-3.5 w-3.5" />
-            Releases
-          </a>
-        </Button>
       </div>
 
       <div className="scroll-slim max-h-[calc(100dvh-260px)] min-h-[320px] space-y-2 overflow-y-auto pr-1">
