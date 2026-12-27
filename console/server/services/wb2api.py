@@ -19,7 +19,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from .. import config
-from .filelock import file_lock
+from .filelock import file_lock, upstream_config_lock
 from . import realm as _realm
 from .errtext import err_text
 from .realm import realm_of, supports_checkin
@@ -61,8 +61,31 @@ def _safe_file(filename: str, auth_dir: Path | None = None) -> Path:
     return target
 
 
+def _read_account_json(path: Path) -> dict:
+    """坏文件只影响自身，不能让整组列表或续期巡检中断。"""
+    if path.is_symlink():
+        raise ValueError('账号文件不能是符号链接')
+    raw = json.loads(path.read_text(encoding='utf-8'))
+    if not isinstance(raw, dict) or any(
+        raw.get(key) is not None and not isinstance(raw[key], dict) for key in ('account', 'auth')
+    ):
+        raise ValueError('账号文件格式异常')
+    return raw
+
+
 def read_account_file(filename: str, auth_dir: Path | None = None) -> dict:
-    return json.loads(_safe_file(filename, auth_dir).read_text(encoding='utf-8'))
+    return _read_account_json(_safe_file(filename, auth_dir))
+
+
+def account_expiry(value: object) -> int:
+    """Unix 秒，缺失或超出可表示的日期范围时返回 0（未知）。"""
+    if isinstance(value, bool):
+        return 0
+    try:
+        exp = int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return exp if 0 < exp <= 253402300799 else 0  # 9999-12-31 23:59:59 UTC
 
 
 def set_account_proxy(filename: str, proxy: str, auth_dir: Path | None = None) -> dict:
@@ -282,7 +305,7 @@ _SESSION_DEAD_CACHE: dict = {'at': 0.0, 'set': set()}
 
 def _session_dead_cached() -> set[str]:
     now = time.time()
-    if now - float(_SESSION_DEAD_CACHE['at']) > 30:
+    if not 0 <= now - float(_SESSION_DEAD_CACHE['at']) <= 30:
         try:
             from .credits import session_dead_uids
             _SESSION_DEAD_CACHE['set'] = session_dead_uids()
@@ -322,13 +345,15 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
     files += sorted(base.glob('workbuddy*.json.disabled'))
     for path in files:
         try:
-            raw = json.loads(path.read_text(encoding='utf-8'))
+            raw = _read_account_json(path)
         except Exception:
             continue
         acct = raw.get('account', {}) or {}
         auth = raw.get('auth', {}) or {}
-        exp = int(auth.get('expiresAt', 0) or 0)
+        exp = account_expiry(auth.get('expiresAt'))
         token = str(auth.get('accessToken') or '')
+        realm = realm_of({'realm': str(raw.get('realm') or auth.get('realm') or ''),
+                          'domain': str(auth.get('domain') or '')})
 
         # 上游 `Parse` 明确拒绝的情形：accessToken 为空时直接返回
         # `parse_error: missing accessToken`，`LoadDir` 随即静默跳过该文件
@@ -363,7 +388,7 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
                 # 旧的 proxy_pool（一个账号挂多条线路）已废弃，不再透传。
                 'proxy_session': str(raw.get('proxy_session') or ''),
                 'uid': str(acct.get('uid', '')),
-                'nickname': acct.get('nickname') or '未命名',
+                'nickname': str(acct.get('nickname') or '未命名'),
                 'enterprise_id': acct.get('enterpriseId', '') or '',
                 'expires_at': exp,
                 # expiresAt=0 is an unknown expiry, not an already expired token.
@@ -376,8 +401,7 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
                 # 账号所属版本（cn / global）。上游据此路由到不同上游，
                 # 管理端据此做视图过滤与端点分派；存量文件无 realm 字段时
                 # 按 domain 回退，domain 也为空则判 cn（行为与升级前一致）
-                'realm': realm_of({'realm': raw.get('realm') or auth.get('realm'),
-                                   'domain': auth.get('domain')}),
+                'realm': realm,
                 'domain': str(auth.get('domain') or ''),
                 # 手写权重（issue #187）：0 = 未设置（上游按 1.0 处理）。
                 # 原样给出，不做钳制——界面要按文件里的真实值回显，
@@ -392,9 +416,7 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
                 # 2026-12-16 抓包）；企业账号（enterpriseId 非空）没有个人成长体系：
                 # 签到端点恒返回 400 code=10001「企业账号不支持该操作」（实测 2026-10-18）。
                 # 这里把企业账号置 False，面板不渲染签到按钮、定时任务也不发起请求。
-                'checkin_supported': not str(acct.get('enterpriseId') or '').strip() and supports_checkin(
-                    realm_of({'realm': raw.get('realm') or auth.get('realm'),
-                              'domain': auth.get('domain')})),
+                'checkin_supported': not str(acct.get('enterpriseId') or '').strip() and supports_checkin(realm),
                 'source': 'file',
                 # 已知上游不会加载该文件时的原因（空 = 没发现明显问题）。
                 # 目前只覆盖「accessToken 为空」这一条——那是上游 `Parse`
@@ -444,7 +466,7 @@ def merge_pool_status(accounts: list[dict], status: dict) -> list[dict]:
         if a['needs_relogin']:
             a['credits'] = None
             if not a.get('invalid_reason'):
-                a['invalid_reason'] = '登录态失效（被上游作废），需重登'
+                a['invalid_reason'] = '登录态失效（连续被上游拒绝），请检查令牌或重新登录'
         if not p:
             # 上游未返回该账号：可能刚添加尚未重载，也可能上游根本没加载成功。
             # 保持其余字段为 None（前端据此单独展示，而不是当成「在线」）。
@@ -455,6 +477,9 @@ def merge_pool_status(accounts: list[dict], status: dict) -> list[dict]:
             # 反而要去查文件（实测会在界面上产生这种误导）。
             if a.get('disabled_by_panel') and not a.get('invalid_reason'):
                 a['invalid_reason'] = '已在本面板临时禁用（不会被上游加载）'
+                # #581 这条是未入池的展示说明，不代表凭证失效。单次签到不能
+                # 靠匹配上面的文案放行，也不能忽略已有的真实错误。
+                a['invalid_reason_code'] = 'panel_disabled'
             continue
         credits = p.get('credits')
         # 登录态失效时上游那份 credits 也是旧快照，不能覆盖掉上面刚置的空值。
@@ -563,11 +588,9 @@ def set_account_disabled(filename: str, disabled: bool,
 
     实现原理
     --------
-    上游 `auth.LoadAuthFiles` 用 glob `workbuddy*.json` 收集账号文件，所以把文件
-    改名成 `workbuddy-xxx.json.disabled` 之后它就不再被加载——账号随即从池里消失、
-    不会被选中。启用就是改回原名。上游**没有**任何禁用/启用的 HTTP 接口
-    （它内部有 `Disable`/`ReviveDisabled`，但只被自身的错误处理调用，未对外暴露），
-    而且 `state.json` 每 5 秒被上位机覆盖、改它没有意义，所以改名是唯一可行路径。
+    上游 `auth.LoadAuthFiles` 与面板本地分组都只收集 `workbuddy*.json`，改名成
+    `workbuddy-xxx.json.disabled` 就会退出选号池。启用时改回原名。面板管理的
+    同址独立目录在每次请求时读盘，不使用共享上游的管理接口，也不需要重启。
 
     生效方式（新旧上游不同）
     ------------------------
@@ -599,20 +622,20 @@ def set_account_disabled(filename: str, disabled: bool,
     base_path = _safe_file(base, base_dir)
     disabled_path = base_dir / (base + _DISABLED_SUFFIX)
 
-    if disabled:
-        if disabled_path.exists():
-            return {'file': disabled_path.name, 'disabled': True, 'changed': False}
-        if not base_path.exists():
+    # 与令牌续期等写入者共用锁。若两种文件同时存在，保留两份并提示人工核对。
+    with file_lock(base_path), file_lock(disabled_path):
+        for path in (base_path, disabled_path):
+            if path.is_symlink() or (path.exists() and not path.is_file()):
+                raise ValueError('账号路径必须是普通文件')
+        source, destination = (base_path, disabled_path) if disabled else (disabled_path, base_path)
+        if destination.exists():
+            if source.exists():
+                raise ValueError('同名的启用和停用文件同时存在，请先核对账号文件')
+            return {'file': destination.name, 'disabled': disabled, 'changed': False}
+        if not source.exists():
             raise ValueError(f'账号文件不存在：{base}')
-        base_path.rename(disabled_path)
-        return {'file': disabled_path.name, 'disabled': True, 'changed': True}
-
-    if base_path.exists():
-        return {'file': base_path.name, 'disabled': False, 'changed': False}
-    if not disabled_path.exists():
-        raise ValueError(f'账号文件不存在：{base}')
-    disabled_path.rename(base_path)
-    return {'file': base_path.name, 'disabled': False, 'changed': True}
+        source.rename(destination)
+        return {'file': destination.name, 'disabled': disabled, 'changed': True}
 
 
 ASYNC_HEADERS = {'Content-Type': 'application/json'}
@@ -676,7 +699,8 @@ def _admin_route_missing(resp: object) -> bool:
 
 async def _admin_account_call(uid: str, action: str, *, reason: str = '',
                               base_url: str | None = None,
-                              api_key: str | None = None, payload: dict | None = None) -> tuple[bool, str, str, dict]:
+                              api_key: str | None = None, payload: dict | None = None,
+                              report_rejection: bool = False) -> tuple[bool, str, str, dict]:
     """调上游的 `POST /admin/accounts/{uid}/{action}`，返回 (成功, 说明, 结果码, 回显)。
 
     三个 action（disable / enable / revive）的**错误语义完全一样**，所以只写一份；
@@ -687,7 +711,8 @@ async def _admin_account_call(uid: str, action: str, *, reason: str = '',
       · `ok`        —— 调用成功（注意：成功 ≠ 账号已回到选号池，见 revive_account）；
       · `no_route`  —— 上游没注册这组接口（旧版本、或 `admin.enabled=false`）；
       · `not_found` —— 接口在，但该 uid 不在池里（文件还没被加载等）；
-      · `error`     —— 其它失败（网络、5xx、鉴权）。
+      · `rejected`  —— 仅 report_rejection=True 时，明确拒绝且未执行的请求；
+      · `error`     —— 其它失败（网络、5xx、默认情况下的鉴权失败）。
 
     ## 关于 `admin.enabled` 默认关闭
 
@@ -714,10 +739,12 @@ async def _admin_account_call(uid: str, action: str, *, reason: str = '',
         if _admin_route_missing(resp):
             return False, '上游未启用管理接口（admin.enabled=false 或版本较旧）', 'no_route', {}
         return False, '该账号不在上游账号池里', 'not_found', {}
-    if resp.status_code == 401:
-        return False, '上游拒绝了鉴权（api_key 不一致）', 'error', {}
     if resp.status_code >= 400:
-        return False, f'上游返回 {resp.status_code}', 'error', {}
+        # 队列遇到超时或网关故障须保留写入意图，明确拒绝时才可安全撤销。
+        rejected = report_rejection and resp.status_code in (400, 401, 403, 405, 422, 429)
+        message = ('上游拒绝了鉴权（api_key 不一致）' if resp.status_code == 401
+                   else f'上游返回 {resp.status_code}')
+        return False, message, 'rejected' if rejected else 'error', {}
     try:
         payload = resp.json()
     except Exception:  # noqa: BLE001 —— 回显只是锦上添花，解析不了不算失败
@@ -749,7 +776,7 @@ async def clear_refresh_risk(uid: str, **kwargs) -> tuple[bool, str, str, dict]:
 
 async def set_manual_disabled(uid: str, disabled: bool, reason: str = '',
                               *, base_url: str | None = None,
-                              api_key: str | None = None) -> tuple[bool, str, str]:
+                              api_key: str | None = None, report_rejection: bool = False) -> tuple[bool, str, str]:
     """用上游的 `manual_disabled` 状态位停用/启用账号。
 
     ## 为什么优先用它，而不是改文件名（issue #45）
@@ -773,7 +800,7 @@ async def set_manual_disabled(uid: str, disabled: bool, reason: str = '',
     """
     ok, msg, code, _ = await _admin_account_call(
         uid, 'disable' if disabled else 'enable', reason=reason,
-        base_url=base_url, api_key=api_key)
+        base_url=base_url, api_key=api_key, report_rejection=report_rejection)
     if not ok:
         return False, msg, code
     return True, ('已通过上游状态位停用（签到与保活照常执行）' if disabled
@@ -1646,6 +1673,7 @@ def models_source(items: list) -> str:
 # 「保存配置后自动重载」都**静默失效**（不报错、不重试），调用方也一直挂着。
 # 60 秒对启停一个本地进程足够宽裕（正常是秒级）。
 _NATIVE_RESTART_TIMEOUT = 60
+_DOCKER_RESTART_TIMEOUT = 60
 
 
 def _kill_quietly(proc) -> None:
@@ -1712,18 +1740,23 @@ async def restart_container(container: str | None = None) -> tuple[bool, str]:
 
 async def _docker_restart(name: str) -> tuple[bool, str]:
     """`docker restart <name>`。抽出来是因为「默认上游」与「分组」都要用它。"""
+    proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             'docker', 'restart', name,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        _, err = await proc.communicate()
+        _, err = await asyncio.wait_for(proc.communicate(), timeout=_DOCKER_RESTART_TIMEOUT)
         if proc.returncode == 0:
             return True, f'容器 {name} 已重启'
         return False, (err.decode(errors='ignore').strip() or f'docker 退出码 {proc.returncode}')
     except FileNotFoundError:
         return False, _NO_DOCKER_HINT
+    except asyncio.TimeoutError:
+        if proc is not None:
+            _kill_quietly(proc)
+        return False, f'docker restart 超过 {_DOCKER_RESTART_TIMEOUT} 秒未返回，请在宿主机核对容器状态'
     except Exception as exc:  # noqa: BLE001
         return False, str(exc)
 
@@ -2259,6 +2292,7 @@ def _sanitize_section(section: str, incoming: dict) -> dict:
     return out
 
 
+@upstream_config_lock()
 def save_upstream_config(patch: dict) -> dict:
     """仅允许改写 schedule / pool / cooldown / features / upstash 等非敏感段。
 
@@ -2349,8 +2383,7 @@ def save_upstream_config(patch: dict) -> dict:
     # 并发的网关请求可能读到半截文件（api_key / 代理线路回退为空），进程崩溃还会
     # 留下坏配置。与账号文件同一套 tmp + os.replace。
     from .tencent import _atomic_write_json
-    with file_lock(path):
-        _atomic_write_json(path, cfg)
+    _atomic_write_json(path, cfg)
     # 保存后立即让 realm 的配置缓存失效：否则 global.enabled / 两个 base 的改动
     # 最长要 10 秒后才生效，用户会以为没保存成功
     _realm.invalidate()

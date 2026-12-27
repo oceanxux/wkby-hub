@@ -55,6 +55,7 @@ func PrepareBodyOptWithEffortsAndDefault(src []byte, sanitize bool, efforts map[
 	//   - 翻译后删别名字段（上游 Go struct 未知字段宽松，但留着徒增 body 体积与
 	//     排障噪音）。
 	translateMaxCompletionTokens(obj)
+	normalizeStopParameter(obj)
 	// stream_options 仅当 body 未显式带时补 {include_usage: true}（D7）：
 	// 官方 CLI 流式必发该字段，上游据此在末帧返回 usage 用量；显式带则不覆盖。
 	if _, has := obj["stream_options"]; !has {
@@ -66,6 +67,7 @@ func PrepareBodyOptWithEffortsAndDefault(src []byte, sanitize bool, efforts map[
 	// 在出站前补 type，属于「让请求通过」的安全网，与 normalizeToolPatterns 同口径。
 	normalizeToolEnumTypes(obj)
 	normalizeRoles(obj)
+	normalizeMessageContent(obj)
 	normalizeImageURL(obj)
 	// tool 配对两步（见 tool_pairing.go）：先重排再清理。所有模型一律执行（独立于
 	// deepseek-only 的 sanitize 开关）。这是「让请求通过」的安全网——不完整配对的
@@ -110,6 +112,32 @@ func PrepareBodyOptWithEffortsAndDefault(src []byte, sanitize bool, efforts map[
 	return out
 }
 
+// normalizeMessageContent 把「无内容」的 messages[].content 归一为空串。
+//
+// 上游只认 content:"" 这一种「无内容」写法：JSON null、缺字段、空数组 [] 一律
+// 400 code=4001 param is invalid，且换号重试无效。
+// 非空数组（多模态 parts）、字符串与其他形态原样；messages 整体为空不在此兜。
+func normalizeMessageContent(obj map[string]any) {
+	msgs, ok := obj["messages"].([]any)
+	if !ok {
+		return
+	}
+	for _, rawMsg := range msgs {
+		msg, ok := rawMsg.(map[string]any)
+		if !ok {
+			continue
+		}
+		c, has := msg["content"]
+		if !has || c == nil {
+			msg["content"] = ""
+			continue
+		}
+		if parts, ok := c.([]any); ok && len(parts) == 0 {
+			msg["content"] = ""
+		}
+	}
+}
+
 // translateMaxCompletionTokens 把 OpenAI 别名 max_completion_tokens 翻译为上游
 // 认的 max_tokens（吸收 PR #116）。调用点在 PrepareBodyOptWithEffortsAndDefault
 // 管线 stream 强制之后（同一预处理管线挂载，任务书 prompt-too-long §3）。
@@ -142,6 +170,25 @@ func translateMaxCompletionTokens(obj map[string]any) {
 			obj["max_tokens"] = int64(v)
 		}
 	}
+}
+
+// normalizeStopParameter 把 OpenAI 的 string|string[] stop 字段适配为上游 Go
+// 请求的 []string。空字符串会被当成空停止序列，因此删除该字段而不是发送 [""]；
+// 数组与 null 原样保留，其他类型维持现状交给上游校验。
+func normalizeStopParameter(obj map[string]any) {
+	stop, exists := obj["stop"]
+	if !exists {
+		return
+	}
+	value, ok := stop.(string)
+	if !ok {
+		return
+	}
+	if value == "" {
+		delete(obj, "stop")
+		return
+	}
+	obj["stop"] = []string{value}
 }
 
 // effortRank 档位从低到高。

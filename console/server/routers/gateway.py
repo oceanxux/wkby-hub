@@ -3,13 +3,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import math
 import os
 import re
-from urllib.parse import urlsplit
-import logging
 import threading
 import time
 import uuid
+from collections import OrderedDict, deque
+from typing import NamedTuple
+from urllib.parse import urlsplit
 
 import anyio
 import httpx
@@ -17,7 +20,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, db, iputil, keysvc, upstreamsvc
-from ..services import grouppool, modelcatalog, modelmap, proxyroutes, tap as tap_svc, upstreamtimeout
+from ..services import grouppool, imagebudget, modelcatalog, modelmap, tap as tap_svc, tencent, upstreamtimeout
 from ..config import _env_int
 from ..routers.security import get_config as get_security_config
 
@@ -93,16 +96,95 @@ def _model_missing_body(payload: object, text: str) -> dict | None:
     重试无意义（换多少账号都没有这个模型），而 5xx 会让客户端反复重试、也把
     排障方向带到「号池挂了」。只在文案确实来自 11102 时改判，其余原样透传。
     """
-    if not text or ('11102' not in text and 'service info not found' not in text):
-        return None
     err = payload.get('error') if isinstance(payload, dict) else None
-    message = str(err.get('message') or '') if isinstance(err, dict) else ''
+    source = err if isinstance(err, dict) else payload
+    if isinstance(err, str):
+        code, detail = tencent._error_fields({'message': err}, payload.get('code'))
+        message = err
+    elif isinstance(source, dict):
+        code, detail = tencent._error_fields(source, payload.get('code'))
+        message = str(source.get('message') or source.get('msg') or '')
+    else:
+        code, detail = tencent._parse_error_body(text, 503)
+        message = ''
+    # requestId / 模型名中恰好包含 11102 不代表请求的模型不存在。
+    if (str(code) not in ('11102', 'model_not_found')
+            and 'service info not found' not in detail.lower()
+            and not re.match(r'^\s*(?:code\s*[:=]\s*)?11102(?:\s|[:：]|$)', detail, re.I)):
+        return None
     body: dict = {'error': {'message': message or text[:500],
                             'type': 'invalid_request_error',
                             'code': 'model_not_found'}}
-    if isinstance(err, dict) and err.get('gateway_hint'):
-        body['error']['gateway_hint'] = err['gateway_hint']
+    hint = _error_hint(payload)
+    if hint:
+        body['error']['gateway_hint'] = hint
     return body
+
+
+class _UpstreamFailure(NamedTuple):
+    status: int
+    body: object
+    text: str
+    headers: dict[str, str]
+
+    @property
+    def missing_model(self) -> bool:
+        error = self.body.get('error') if isinstance(self.body, dict) else None
+        return self.status == 404 and isinstance(error, dict) and error.get('code') == 'model_not_found'
+
+    def openai_response(self) -> JSONResponse:
+        body = self.body if self.body is not None else {
+            'error': {'message': self.text[:1000], 'type': 'api_error'}}
+        return JSONResponse(body, status_code=self.status, headers=self.headers)
+
+
+def _http_failure(resp, data: object, text: str | None = None) -> _UpstreamFailure | None:
+    """三个协议统一判断上游的 HTTP 错误，再按各自格式返回。成功路径不读正文。"""
+    status = resp.status_code
+    if status < 400:
+        return None
+    if text is None:
+        text = getattr(resp, 'text', '') or (str(data) if data is not None else '')
+    if not text.strip():
+        text = f'HTTP {status}'
+    if status >= 500:
+        missing = _model_missing_body(data, text)
+        if missing is not None:
+            return _UpstreamFailure(404, missing, text, {})
+    headers: dict[str, str] = {}
+    if status == 429:
+        supplied = str((getattr(resp, 'headers', None) or {}).get('retry-after', '')).strip()
+        seconds = int(supplied) if re.fullmatch(r'[0-9]{1,5}', supplied) else 0
+        if not 0 < seconds <= 86400:
+            seconds = _retry_after_seconds(text)
+        headers = _retry_after_header(seconds) or {}
+    return _UpstreamFailure(status, data, text, headers)
+
+
+async def _read_http_failure(resp, client, *, limit: int = 1 << 20) -> _UpstreamFailure:
+    """开流前收到 4xx/5xx。限量拼好错误体再解码，截取日志不能破坏 JSON。"""
+    raw = bytearray()
+    try:
+        async for chunk in resp.aiter_bytes():
+            raw.extend(chunk[:limit - len(raw)])
+            if len(raw) >= limit:
+                break
+    except Exception:  # noqa: BLE001 - 已收到状态行，读失败也要保留原始 HTTP 状态
+        pass
+    finally:
+        with _shielded_cleanup():
+            try:
+                await resp.aclose()
+            finally:
+                await client.aclose()
+    text = raw.decode('utf-8', errors='replace')
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        data = None
+    failure = _http_failure(resp, data, text)
+    assert failure is not None
+    return failure
 
 
 def _oai_error(message: str, status: int = 400, err_type: str = 'invalid_request_error',
@@ -295,42 +377,59 @@ async def _read_json_body(request: Request) -> tuple[dict | None, JSONResponse |
     return body, None
 
 
-# ── 简单的每密钥速率限制（滑动窗口）─────────────────────
-# 目的：单个密钥被打爆时保护上游账号池，避免拖垮其他调用方。
-# 计数放在进程内存，单实例足够；多实例部署时可换成 Redis。
-_rate: dict[int, list[float]] = {}
+# ── 网关总量 + 每密钥 RPM（issue #52、#575）─────────────
+# 单进程滑动窗口。None 是所有密钥共用的窗口，整数是密钥 id。
+# 按最后一次放行排序，过期时只需从头摘掉已闲置的窗口。
+_rate: OrderedDict[int | None, deque[float]] = OrderedDict()
+_rate_lock = threading.Lock()
 RATE_WINDOW = 60
-RATE_MAX_PER_MIN = _env_int('WB_GATEWAY_RATE_PER_MIN', 120)
+RATE_MAX_PER_MIN = config.GATEWAY_RATE_PER_MIN
 
 
-def _rate_limited(key: dict) -> tuple[bool, int]:
-    """返回 (是否限流, 窗口内计数)。
+class _RateDecision(NamedTuple):
+    limited: bool
+    count: int
+    retry_after: int = 0
+    message: str = ''
 
-    **只有放行的请求才占用窗口额度**（issue #52）。此前不分放行与拒绝一律
-    `append()`，被拒的请求同样计入，于是与客户端重试构成正反馈：客户端以高于
-    阈值的速率持续重试时，窗口计数永远降不回阈值以下，表现为「凑满一窗之后
-    持续全拒、永不恢复」——限流器本该限速，却变成了熔断。
 
-    现在的语义是「滑动窗口内**放行**了多少次」：超出的请求被拒且不占额度，
-    因此客户端把速率降到阈值以下能立刻恢复，保持高于阈值则稳定放行到上限
-    （多余的被拒，不会雪崩）。放行数上限仍是 `RATE_MAX_PER_MIN`。
-    """
+def _rate_limited(key: dict, global_rpm: int = 0) -> _RateDecision:
+    """两层都可放行才一起记一笔。被任一层拒绝的重试都不能挤占另一层额度。"""
     kid = int(key['id'])
-    if RATE_MAX_PER_MIN <= 0:
-        return False, 0
-    now = time.time()
-    hits = [t for t in _rate.get(kid, []) if now - t < RATE_WINDOW]
-    limited = len(hits) >= RATE_MAX_PER_MIN
-    if not limited:
-        hits.append(now)
-    # 拒绝的分支也要回写：窗口内已过期的记录要顺手清掉，否则长期被限的密钥
-    # 会一直拖着一串陈旧时间戳（金额上限看不出问题，但内存是白占的）。
-    _rate[kid] = hits
-    # 顺带清理过期键，避免长期运行后字典无限增长
-    if len(_rate) > 2000:
-        for k in [k for k, v in _rate.items() if not v or now - v[-1] > RATE_WINDOW]:
-            _rate.pop(k, None)
-    return limited, len(hits)
+    limit = key.get('rpm_limit') or RATE_MAX_PER_MIN
+    with _rate_lock:
+        now = time.monotonic()
+        cutoff = now - RATE_WINDOW
+        while _rate and next(iter(_rate.values()))[-1] <= cutoff:
+            _rate.popitem(last=False)
+
+        windows = []
+        denied = None
+        for slot, cap in ((kid, limit), (None, global_rpm)):
+            if cap <= 0:
+                _rate.pop(slot, None)
+                continue
+            hits = _rate.get(slot)
+            if hits is None:
+                hits = deque()
+            while hits and hits[0] <= cutoff:
+                hits.popleft()
+            windows.append((slot, hits))
+            if len(hits) >= cap:
+                # 热调低上限后可能需要多笔过期才能放行，不能只等最早一笔。
+                # 两层都超限时取较长等待，向上取整避免客户端提早重试。
+                wait = max(1, math.ceil(hits[-cap] + RATE_WINDOW - now))
+                if denied is None or wait > denied.retry_after:
+                    scope = '网关总请求' if slot is None else '该密钥请求'
+                    denied = _RateDecision(True, len(hits), wait,
+                                           f'{scope}过于频繁（{RATE_WINDOW}s 内上限 {cap} 次）')
+        if denied is not None:
+            return denied
+        for slot, hits in windows:
+            hits.append(now)
+            _rate[slot] = hits
+            _rate.move_to_end(slot)
+        return _RateDecision(False, len(windows[0][1]) if windows else 0)
 
 
 # ── 未鉴权入口的入站日志采样 ─────────────────────────────
@@ -558,9 +657,18 @@ def _image_part_to_openai(part: dict) -> dict | None:
         return ''
 
     if kind in ('input_image', 'image_url'):
-        url = _url_of(part.get('image_url')) or _url_of(part.get('url'))
+        source = part.get('image_url')
+        url = _url_of(source) or _url_of(part.get('url'))
         if url:
-            return {'type': 'image_url', 'image_url': {'url': url}}
+            # Chat 的 detail 在 image_url 内，Responses 的 input_image 则在外层。
+            # 只传标准档位，避免把对象里的任意附加字段带给上游。
+            image = {'url': url}
+            detail = source.get('detail') if isinstance(source, dict) else None
+            if detail is None:
+                detail = part.get('detail')
+            if detail in ('auto', 'low', 'high', 'original'):
+                image['detail'] = detail
+            return {'type': 'image_url', 'image_url': image}
         return None
     if kind == 'image':
         source = part.get('source')
@@ -629,6 +737,13 @@ def _response_account(resp: object) -> str | None:
     return str(val).strip() if val else None
 
 
+def _account_fields(resp: object) -> dict:
+    """同址分组直接返回账号，不产生默认上游日志；空组或命中模型台账时也不等回填。"""
+    return {'account': _response_account(resp),
+            'account_expected': getattr(resp, 'wb_group_account', None) is None}
+
+
+@db.recording_usage()
 def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt: int, ct: int, latency: int, ua: str | None, error: str | None, stream: bool, *, credit: float | None = None, first_token: int | None = None, first_frame: int | None = None, usage: dict | None = None, effort: str | None = None, account: str | None = None, account_expected: bool = True, protocol: str = 'chat', task_id: str | None = None, task_status: str | None = None, settled: bool | None = None, count_usage: bool = False) -> None:
     """记录调用日志与用量。
 
@@ -730,19 +845,20 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
                 # 「整段输入按未命中价」，长对话会高估好几倍。
                 db.bump_usage(key['id'], model_clean, pt, ct, credit, realm=realm,
                               cache_hit=cache_hit, cache_miss=cache_miss,
-                              ts=log_ts)
+                              ts=log_ts, mapped_model=mapped_clean)
         except Exception as exc:  # noqa: BLE001
             logger.warning('累计用量失败（不影响请求）: %s', exc)
 
 
-def _global_ip_blocked(ip: str) -> bool:
+def _global_ip_blocked(ip: str, sec: dict | None = None) -> bool:
     """全局入站 IP 规则是否拦截该来源（未启用安全策略时恒为放行）。
 
     从 `_authorize` 抽出：`/v1/usage` 与调用路径必须同口径——它虽是只读端点，
     但同样暴露密钥元数据与余量，被全局黑名单拦住的来源不该换条路就能查
     （2026-10-21 安全检查 L4）。
     """
-    sec = get_security_config()
+    if sec is None:
+        sec = get_security_config()
     if not sec.get('enabled'):
         return False
     rules = [
@@ -786,8 +902,9 @@ def _authorize(request: Request, model: str | None,
     # 一条本不该在那儿的记录，且看不出它原本指向国际版。
     mapped = _map_model(model) if mapped is None else mapped
 
-    # 全局入站 IP 规则
-    if _global_ip_blocked(ip):
+    # 共用同一份安全配置快照，网关总 RPM 与 IP 策略开关互相独立。
+    sec = get_security_config()
+    if _global_ip_blocked(ip, sec):
         _log_ip(ip, path, True, ua, 'ip_blocked')
         _record(key, ip, model or '', mapped or '', 403, 0, 0, 0, ua, 'IP 被拦截', False,
                 account_expected=False, protocol=protocol)
@@ -816,14 +933,14 @@ def _authorize(request: Request, model: str | None,
             retry_after=60 if reject_status == 429 else None,
         )
 
-    limited, count = _rate_limited(key)
-    if limited:
-        msg = f'请求过于频繁（{RATE_WINDOW}s 内超过 {RATE_MAX_PER_MIN} 次）'
+    rate = _rate_limited(key, sec.get('global_rpm', 0))
+    if rate.limited:
+        msg = rate.message
         _record(key, ip, model or '', mapped or '', 429, 0, 0, 0, ua, msg, False,
                 account_expected=False, protocol=protocol)
         _log_ip(ip, path, True, ua, 'rate_limited')
         return None, ip, _oai_error(msg, 429, 'rate_limit_error', 'rate_limit_exceeded',
-                                    retry_after=RATE_WINDOW)
+                                    retry_after=rate.retry_after)
 
     _log_ip(ip, path, False, ua)
     return key, ip, None
@@ -885,7 +1002,7 @@ def _upstream_headers(upstream: dict | None = None) -> dict:
 
 
 def _upstream_hint(upstream: dict | None) -> str:
-    """502/503 时补一句「本次打的是哪个上游、这一跳会不会走出口代理」。
+    """只为面板日志补充上游主机、端口与是否经出口代理（不用于客户端响应）。
 
     为什么要有（issue #167：两位用户都报「直接 curl 上游是通的、经面板全 502」）：
     原来的报错只有异常文本，看不出面板往哪打的、中间有没有代理。而最常见的两种成因
@@ -905,23 +1022,38 @@ def _upstream_hint(upstream: dict | None) -> str:
     try:
         parts = urlsplit(base)
         host = parts.hostname
-        if not host:
+        if parts.scheme not in ('http', 'https') or not host or not re.fullmatch(r'[a-zA-Z0-9._:-]+', host):
             return ''
-        # 报错只回显排障必需的 scheme/host/port/path；userinfo、query、fragment
-        # 可能带上游凭据或签名，绝不能出现在客户端响应与请求日志里。
+        # 路径、userinfo、query、fragment 均可能带上游凭据或签名。
         hostname = f'[{host}]' if ':' in host else host
         netloc = hostname + (f':{parts.port}' if parts.port else '')
-        safe_base = f'{parts.scheme}://{netloc}{parts.path}'
+        safe_base = f'{parts.scheme}://{netloc}'
     except ValueError:
         return ''
     proxy = config.effective_http_proxy()
     if proxy and host:
         if config._is_internal_host(host):       # noqa: SLF001 —— 与转发判断同一份实现
             return f'（本次请求的上游：{safe_base}；该地址属内网/本机，这一跳直连）'
-        masked = proxyroutes.mask_url(proxy)
-        return (f'（本次请求的上游：{safe_base}；这一跳会经出口代理 {masked} —— '
-                f'代理到不了这个地址就会 502）')
+        return f'（本次请求的上游：{safe_base}；这一跳经出口代理，代理无法连接上游时会返回 502）'
     return f'（本次请求的上游：{safe_base}）'
+
+
+_UPSTREAM_UNAVAILABLE = '上游暂不可用，请稍后重试或联系管理员'
+
+
+def _unavailable_response() -> JSONResponse:
+    return _oai_error(_UPSTREAM_UNAVAILABLE, 502, 'api_error', 'upstream_unavailable')
+
+
+def _upstream_diagnostic(exc: Exception, upstream: dict | None) -> str:
+    # httpx 的异常文本可能包含完整请求 URL、非法认证头或代理地址。
+    # 只记录异常类型，既不复制异常文本，也不尝试事后用正则猜测凭据边界。
+    kind = type(exc).__name__
+    try:
+        hint = _upstream_hint(upstream)
+    except Exception:  # noqa: BLE001 - 配置损坏时也不能把原来的 502 变成 500
+        hint = ''
+    return f'上游不可用（{kind}）{hint}'
 
 
 def _upstream_for(key: dict | None, *, ip: str, model: str, mapped: str,
@@ -940,7 +1072,7 @@ def _upstream_for(key: dict | None, *, ip: str, model: str, mapped: str,
         # 这里不加 _upstream_hint：本函数讲的是「密钥绑定的上游不可用」，作用域里
         # 也没有那个上游对象 —— 报出默认上游的地址只会把人带偏（异常文本已经说清
         # 是哪个分组、该启用还是改绑）。
-        return None, _oai_error(str(exc), 503, 'api_error', 'upstream_unavailable')
+        return None, _oai_error(exc.public_message, 503, 'api_error', 'upstream_unavailable')
 
 
 def _scan_sse(pending: str, usage: dict) -> tuple[str, bool]:
@@ -1130,9 +1262,11 @@ async def list_models(request: Request):
             payload = _as_anthropic_models(payload)
         return JSONResponse(payload, status_code=resp.status_code)
     except Exception as exc:  # noqa: BLE001
+        diagnostic = _upstream_diagnostic(exc, upstream)
         latency = int((time.time() - started) * 1000)
-        _record(key, ip, '', '', 502, 0, 0, latency, request.headers.get('user-agent'), str(exc), False)
-        return _oai_error(f'上游不可用: {exc}' + _upstream_hint(upstream), 502, 'api_error', 'upstream_unavailable')
+        _record(key, ip, '', '', 502, 0, 0, latency, request.headers.get('user-agent'), diagnostic, False,
+                account_expected=False)
+        return _unavailable_response()
 
 
 def _as_anthropic_models(payload: object) -> object:
@@ -1473,6 +1607,7 @@ async def _chat(request: Request, upstream_path: str):
     if trace_id:
         up_headers['X-Trace-ID'] = trace_id
     started = time.time()
+    await imagebudget.apply(body)
 
     if not stream:
         try:
@@ -1487,18 +1622,13 @@ async def _chat(request: Request, upstream_path: str):
                 data = None
             pt = int(usage.get('prompt_tokens') or 0)
             ct = int(usage.get('completion_tokens') or 0)
-            error = None if resp.status_code < 400 else (str(data)[:500] if data is not None else resp.text[:500])
-            # 只在出错时读一次正文：成功路径不该为了「万一要改判」去碰 .text
-            #（那会让只有 json() 的响应对象直接炸，也白读一遍大响应体）。
-            text_repr = resp.text[:2000] if resp.status_code >= 400 else ''
-            missing = _model_missing_body(data, text_repr) if resp.status_code >= 500 else None
-            # 记账用「实际回给客户端的」状态码：11102 改判成 404 之后，日志里再写
-            # 503 会让人以为号池挂了（与响应体不一致）。
-            rec_status = 404 if missing is not None else resp.status_code
+            failure = _http_failure(resp, data)
+            error = failure.text[:500] if failure else None
+            rec_status = failure.status if failure else resp.status_code
             _record(
                 key, ip, requested_model or '', mapped or '', rec_status, pt, ct,
                 latency, ua, error, False, usage=usage, effort=effort,
-                account=_response_account(resp),
+                **_account_fields(resp),
             )
             # 抓包（Trace Tap）：在记账之后、响应返回之前落库。放在这里而不是
             # 转发之前，是因为非流式要拿到完整响应体才算「这一轮到底回了什么」。
@@ -1509,27 +1639,24 @@ async def _chat(request: Request, upstream_path: str):
                 error=error, upstream_body=body, upstream_headers=up_headers,
                 trace_id=trace_id,
             )
-            if missing is not None:
-                return JSONResponse(missing, status_code=404)
-            retry_after = None
-            if resp.status_code == 429 and data is not None:
-                retry_after = _retry_after_seconds(json.dumps(data, ensure_ascii=False))
-            headers = _retry_after_header(retry_after)
+            if failure:
+                return failure.openai_response()
             if data is not None:
-                return JSONResponse(data, status_code=resp.status_code, headers=headers)
+                return JSONResponse(data, status_code=resp.status_code)
             return JSONResponse({'error': {'message': resp.text[:1000], 'type': 'api_error'}},
-                                status_code=resp.status_code, headers=headers)
+                                status_code=resp.status_code)
         except Exception as exc:  # noqa: BLE001
+            diagnostic = _upstream_diagnostic(exc, upstream)
             latency = int((time.time() - started) * 1000)
-            _record(key, ip, requested_model or '', mapped or '', 502, 0, 0, latency, ua, str(exc), False,
+            _record(key, ip, requested_model or '', mapped or '', 502, 0, 0, latency, ua, diagnostic, False,
                     account_expected=_account_expected_after_error(exc))
             tap_svc.capture(
                 body=client_body, headers=request.headers.items(), key=key, ua=ua,
                 path=upstream_path, protocol='chat', status=502, latency_ms=latency,
-                stream=False, error=str(exc), upstream_body=body,
+                stream=False, error=diagnostic, upstream_body=body,
                 upstream_headers=up_headers, trace_id=trace_id,
             )
-            return _oai_error(f'上游不可用: {exc}' + _upstream_hint(upstream), 502, 'api_error', 'upstream_unavailable')
+            return _unavailable_response()
 
     # 流式转发
     client = grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5)
@@ -1537,41 +1664,23 @@ async def _chat(request: Request, upstream_path: str):
         req = client.build_request('POST', url, json=body, headers=up_headers)
         resp = await client.send(req, stream=True)
     except Exception as exc:  # noqa: BLE001
+        diagnostic = _upstream_diagnostic(exc, upstream)
         await client.aclose()
         latency = int((time.time() - started) * 1000)
-        _record(key, ip, requested_model or '', mapped or '', 502, 0, 0, latency, ua, str(exc), True, effort=effort,
+        _record(key, ip, requested_model or '', mapped or '', 502, 0, 0, latency, ua, diagnostic, True, effort=effort,
                 account_expected=_account_expected_after_error(exc))
-        return _oai_error(f'上游不可用: {exc}' + _upstream_hint(upstream), 502, 'api_error', 'upstream_unavailable')
+        return _unavailable_response()
 
     status_code = resp.status_code
     content_type = resp.headers.get('content-type', 'text/event-stream')
-    picked_account = _response_account(resp)
+    account_fields = _account_fields(resp)
 
-    # 上游的 4xx/5xx 不是 SSE（正文是一小段 JSON），原先按流原样透传：客户端
-    # 拿不到 Retry-After，11102 也只能以 503 出现。这里读完整段错误体后按 JSON
-    # 返回，状态码与文案保持上游原样（唯一的例外是 11102 → 404）。
     if status_code >= 400:
-        raw = await resp.aread()
-        await resp.aclose()
-        await client.aclose()
-        text = raw.decode('utf-8', errors='replace')
-        try:
-            payload: object = json.loads(text)
-        except Exception:  # noqa: BLE001
-            payload = None
+        failure = await _read_http_failure(resp, client)
         latency = int((time.time() - started) * 1000)
-        missing = _model_missing_body(payload, text) if status_code >= 500 else None
-        rec_status = 404 if missing is not None else status_code
-        _record(key, ip, requested_model or '', mapped or '', rec_status, 0, 0,
-                latency, ua, text[:500], True, effort=effort, account=picked_account)
-        if missing is not None:
-            return JSONResponse(missing, status_code=404)
-        headers = _retry_after_header(
-            _retry_after_seconds(text) if status_code == 429 else None)
-        if payload is not None:
-            return JSONResponse(payload, status_code=status_code, headers=headers)
-        return JSONResponse({'error': {'message': text[:1000], 'type': 'api_error'}},
-                            status_code=status_code, headers=headers)
+        _record(key, ip, requested_model or '', mapped or '', failure.status, 0, 0,
+                latency, ua, failure.text[:500], True, effort=effort, **account_fields)
+        return failure.openai_response()
 
     # 抓包用的原始流缓冲。与 `pending` 分开：`pending` 会被 _scan_sse 消费掉
     # （它只保留残缺的最后一行），照它入库会丢掉前面所有数据帧。
@@ -1639,16 +1748,6 @@ async def _chat(request: Request, upstream_path: str):
                     error_text = ('upstream idle for %ds without content'
                                   % idle_limit)
                     break
-                if status_code >= 400:
-                    pending += piece
-                    # 有数据就留一份：早先要等到 4000 字节才取，而上游的错误体
-                    # 通常只有几百字节 → error_text 恒为空，**错误被静默丢弃**：
-                    # 客户端看得到（原样透传），管理端日志却什么都不记，用户来问
-                    # 「为什么失败」时查不到任何线索。与 anthropic 层同口径。
-                    if error_text is None and pending.strip():
-                        error_text = pending[:500]
-                    yield chunk
-                    continue
                 pending += piece
                 pending, saw_content = _scan_sse(pending, usage)
                 if saw_content and first_token_ms is None:
@@ -1678,7 +1777,7 @@ async def _chat(request: Request, upstream_path: str):
                     key, ip, requested_model or '', mapped or '', status_code, pt, ct,
                     latency, ua, error_text, True, usage=usage,
                     first_token=first_token_ms, first_frame=first_frame_ms, effort=effort,
-                    account=picked_account,
+                    **account_fields,
                 )
                 tap_svc.capture(
                     body=client_body, headers=request.headers.items(), key=key, ua=ua,
@@ -1852,14 +1951,14 @@ async def tools_search(request: Request):
         return JSONResponse({'error': {'message': resp.text[:1000], 'type': 'api_error'}},
                             status_code=resp.status_code)
     except Exception as exc:  # noqa: BLE001
+        diagnostic = _upstream_diagnostic(exc, upstream)
         latency = int((time.time() - started) * 1000)
-        _record(key, ip, '', '', 502, 0, 0, latency, ua, str(exc), False,
+        _record(key, ip, '', '', 502, 0, 0, latency, ua, diagnostic, False,
                 account_expected=False)
         tap_svc.capture(
             body=body, headers=request.headers.items(), key=key, ua=ua,
             path=SEARCH_UPSTREAM_PATH, protocol='chat', status=502,
-            latency_ms=latency, stream=False, error=str(exc),
+            latency_ms=latency, stream=False, error=diagnostic,
             upstream_body=body, upstream_headers=up_headers, trace_id=trace_id,
         )
-        return _oai_error(f'上游不可用: {exc}' + _upstream_hint(upstream), 502,
-                          'api_error', 'upstream_unavailable')
+        return _unavailable_response()

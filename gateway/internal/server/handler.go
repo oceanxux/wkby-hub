@@ -118,6 +118,9 @@ type Handler struct {
 	// wafIP WAF IP 级拦截状态机（fail-fast，wafip.go）：短窗多号 WAF 403 →
 	// 激活期轮转遇 WAF 403 直接终止（不放大请求量）。进程内状态、重启清零。
 	wafIP wafIPGate
+	// gw401 并发网关 401 合并（gateway401.go）：同账号并发在途请求同时吃 401 时
+	// 窗口内只计一次 session dead，避免瞬间打满连续 3 次阈值误杀账号。
+	gw401 gateway401Gate
 
 	// largeUsed 最近承接过大上下文请求的号（uid → 时刻），见 LargeRequestBytes。
 	largeMu   sync.Mutex
@@ -632,11 +635,21 @@ func (h *Handler) modelList() []map[string]any {
 // FetchGlobalModels 共享缓存，不会触发第二次上游探测）。
 // GlobalEnabled=false 时 modelList 已不进入本分支（逃生门在调用方 gate）。
 func (h *Handler) fetchGlobalModels() ([]string, *auth.Auth) {
-	acct := h.cfg.Pool.PickExcludingForRealm(nil, "", "global")
-	if acct == nil {
-		return nil, nil
+	const maxProbeAccounts = 3
+	tried := make(map[string]bool, maxProbeAccounts)
+	var lastAcct *auth.Auth
+	for i := 0; i < maxProbeAccounts; i++ {
+		acct := h.cfg.Pool.PickExcludingForRealm(tried, "", "global")
+		if acct == nil {
+			break
+		}
+		tried[acct.UID] = true
+		lastAcct = acct
+		if ids := h.cfg.Upstream.FetchGlobalModels(acct); len(ids) > 0 {
+			return ids, acct
+		}
 	}
-	return h.cfg.Upstream.FetchGlobalModels(acct), acct
+	return nil, lastAcct
 }
 
 // rewriteModel 把 outbound chat body 的 model 字段替换为 bare（保留其余字段原样）。
@@ -679,11 +692,24 @@ func (h *Handler) fetchDynamicModels() []upstream.ModelInfo {
 	}
 	dynamicModelsCache.RUnlock()
 
-	acct := h.cfg.Pool.PickExcludingForRealm(nil, "", "cn")
-	if acct == nil {
+	const maxProbeAccounts = 3
+	tried := make(map[string]bool, maxProbeAccounts)
+	var infos []upstream.ModelInfo
+	var err error
+	for i := 0; i < maxProbeAccounts; i++ {
+		acct := h.cfg.Pool.PickExcludingForRealm(tried, "", "cn")
+		if acct == nil {
+			break
+		}
+		tried[acct.UID] = true
+		infos, err = h.cfg.Upstream.FetchModels(acct)
+		if err == nil && len(infos) > 0 {
+			break
+		}
+	}
+	if len(tried) == 0 {
 		return nil
 	}
-	infos, err := h.cfg.Upstream.FetchModels(acct)
 	if err != nil || len(infos) == 0 {
 		// 拉取失败只进负缓存（5min lastFail），不 NoteError（P1-6/发现 6）：
 		// NoteError 喂的是 chat 熔断器，models 端点偶发 5xx 跨界惩罚 chat 通道
@@ -1181,6 +1207,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.status = http.StatusBadRequest
 				return
 			}
+			// 上游明确声明 retry_policy.retry=false 的参数错误：换账号不会改变
+			// 请求体，立即 400 透传原文，不轮转、不罚号（issue #577）。
+			if kind == upstream.ErrBadParams && upstream.RetryDisabled(respBody) {
+				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
+				fail(acct.UID)
+				msg := string(respBody)
+				if strings.TrimSpace(msg) == "" {
+					msg = "request parameters were rejected by the upstream service"
+				}
+				writeOpenAIErrorHint(w, http.StatusBadRequest, "invalid_request", msg,
+					h.hintOf(kind, string(respBody), bareModel, reqHasImage, uerr))
+				st.status = http.StatusBadRequest
+				return
+			}
 			// 11133「Invalid request parameters」：上游对**请求本身**的拒绝（如 Kimi 系
 			// 模型要求工具 schema 里 enum 必须带 type，缺了整单 400）。同一 body 换任何
 			// 账号都会得到同一个 400 —— 轮转只会把无效请求放大 MaxRotate 倍，而
@@ -1262,6 +1302,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 的是一条 tok=... 的假成功，正是本问题此前查不出来的原因。
 				st.status = http.StatusBadGateway
 				log.Printf("WARN: [server] stream acct=%s model=%s: upstream truncated (no finish_reason/[DONE])", logfmt.Label(acct.UID, acct.Nickname), bareModel)
+			}
+			if incomplete := stats.IncompleteToolCalls(); len(incomplete) > 0 {
+				log.Printf("WARN: [server] stream acct=%s model=%s: incomplete tool_calls arguments (%s)",
+					logfmt.Label(acct.UID, acct.Nickname), bareModel, strings.Join(incomplete, ","))
 			}
 			st.ttfb = stats.TTFB()
 			// usage 缺失时保留 chatStat.toks 的 -1 哨兵（观测缺失 → 显示 "-"），
@@ -1524,6 +1568,10 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		// 排队是全局队列，与账号无关：不冷却、不计数、不禁用。本次请求仍由调用方
 		// 继续轮转（MaxRotate 兜住总次数），最终映射为 429 让客户端等待。
 	case upstream.ErrAuthRejected:
+		// 并发在途的多个请求会同时吃到同一个 401：窗口内只计一次，避免瞬间打满 3 次阈值。
+		if !h.gw401.claim(uid, time.Now()) {
+			return
+		}
 		// 纯 401（无 12153、无业务信封）：凭证被上游拒绝，但单次可能是网关抖动
 		// 或 token 轮换竞态 —— 不直接 Disable（chat 路径误判一次就是永久杀号），
 		// 改走连续计数，达到 sessionDeadThreshold 才禁用。计数器与 12153 共用：

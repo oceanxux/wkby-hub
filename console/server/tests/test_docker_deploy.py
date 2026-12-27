@@ -55,7 +55,7 @@ class _Rep:
         self.state['target_version'] = tag
 
     def set_integrity(self, status: str, digest: str = '') -> None:
-        self.state['signature'] = {'status': status, 'detail': detail}
+        self.state['integrity'] = {'status': status, 'digest': digest}
 
     def finish(self, ok: bool) -> None:
         self.state['ok'] = ok
@@ -137,7 +137,9 @@ class RestartBehaviorTest(unittest.TestCase):
             def __init__(self): self.lines = []
             def log(self, m, level='info'): self.lines.append((level, m))
 
-        with mock.patch.object(mod, 'run', side_effect=lambda cmd, **k: (calls.append(cmd), (0, ''))[1]):
+        # 测试指定的是有 systemctl 的宿主机，执行测试的系统也可能是 Alpine。
+        with mock.patch.object(mod.shutil, 'which', return_value='/usr/bin/systemctl'), \
+             mock.patch.object(mod, 'run', side_effect=lambda cmd, **k: (calls.append(cmd), (0, ''))[1]):
             mod.restart_service(Rep())
         if os.name == 'nt':
             # Windows 没有 systemd，宿主形态在这里走的是 Windows 分支（如实提示
@@ -1615,12 +1617,12 @@ class EntrypointPermissionsTest(unittest.TestCase):
         defined = set(re.findall(r'(?m)^([A-Za-z_][\w]*)\s*\(\)\s*\{', entry))
 
         used: set[str] = set()
-        in_heredoc = False
+        heredoc_end = None
         for raw in entry.splitlines():
             line = raw.strip()
-            if in_heredoc:
-                if line.startswith(heredoc_end):  # type: ignore[possibly-undefined]
-                    in_heredoc = False
+            if heredoc_end is not None:
+                if line == heredoc_end:
+                    heredoc_end = None
                 continue
             if not line or line.startswith('#'):
                 continue
@@ -1632,7 +1634,6 @@ class EntrypointPermissionsTest(unittest.TestCase):
             m = re.search(r'<<-?\s*[\'"]?([A-Za-z_][\w]*)', line)
             if m:
                 heredoc_end = m.group(1)
-                in_heredoc = True
             # 命令起始位置：行首、`; ` `&&` `||` `|` `(` 之后、`then/do/else` 之后。
             # 要求候选词后面紧跟空白或行尾 —— 否则 `-o -g "$PGID"` 里的 `g`、
             # `--supervise` 里的词也会被误当成命令。

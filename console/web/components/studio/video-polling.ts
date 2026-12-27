@@ -53,15 +53,22 @@ export type VideoPollResponse = {
 /** 只接受完整的 http / https 地址；其余协议与带空白、控制字符的地址一律不要。 */
 export function isSafeVideoUrl(url: unknown): url is string {
   if (typeof url !== 'string' || url.length === 0 || url.length > 4096) return false;
-  if (!/^https?:\/\//i.test(url)) return false;
-  return !/[\s\u0000-\u001f\u007f]/.test(url);
+  if (!/^https?:\/\/[^/]/i.test(url) || /[\\\s\u0000-\u001f\u007f]/.test(url)) return false;
+  try {
+    const parsed = new URL(url);
+    return !!parsed.hostname && !parsed.username && !parsed.password;
+  } catch {
+    return false;
+  }
 }
 
 /** 从任务回执里取第一条成品直链；没有或地址不可用时返回空串。 */
 export function videoResultUrl(response: VideoPollResponse | null | undefined): string {
-  const candidates = [...(response?.data ?? []), ...(response?.videos ?? [])];
-  for (const item of candidates) {
-    if (item && isSafeVideoUrl(item.url)) return item.url;
+  for (const candidates of [response?.data, response?.videos]) {
+    if (!Array.isArray(candidates)) continue;
+    for (const item of candidates) {
+      if (item && isSafeVideoUrl(item.url)) return item.url;
+    }
   }
   return '';
 }
@@ -99,6 +106,71 @@ export function isVideoJobExpired(
   ttlMs = JOB_TTL_MS,
 ): boolean {
   return now - job.ts >= ttlMs;
+}
+
+/** 完成回执可能早于成品链接。只读原任务，一次自动补查后由用户决定是否重试。 */
+export function createVideoLinkLookup(options: {
+  fetchTask: VideoPollerOptions['fetchTask'];
+  onFound: (job: VideoPollJob, url: string) => void;
+  onPending: (ids: ReadonlySet<string>) => void;
+}) {
+  const controller = new AbortController();
+  const {signal} = controller;
+  let missing: VideoPollJob[] = [];
+  const tried = new Map<string, number>();
+  const pending = new Map<string, VideoPollJob>();
+  let running = false;
+
+  const drain = async () => {
+    if (running || signal.aborted || !pending.size) return;
+    running = true;
+    try {
+      while (!signal.aborted && pending.size) {
+        const job = pending.values().next().value!;
+        let url = '';
+        try {
+          if (!isVideoJobExpired(job)) url = videoResultUrl(await options.fetchTask(job.id, signal));
+        } catch {
+          // 保留完成记录，允许稍后重试。
+        }
+        if (signal.aborted) return;
+        // 另一标签页可能已补回链接、移除记录，或同一任务号已被复用。
+        if (pending.get(job.id) !== job) continue;
+        pending.delete(job.id);
+        if (url && !isVideoJobExpired(job)) options.onFound(job, url);
+        options.onPending(new Set(pending.keys()));
+      }
+    } finally {
+      running = false;
+    }
+  };
+
+  const setJobs = (jobs: VideoPollJob[]) => {
+    if (signal.aborted) return;
+    missing = jobs.filter(job => isDoneVideoStatus(job.status) && !job.url && !isVideoJobExpired(job));
+    const current = new Map(missing.map(job => [job.id, job.ts]));
+    for (const [id, ts] of tried) {
+      if (current.get(id) === ts) continue;
+      tried.delete(id);
+      pending.delete(id);
+    }
+    for (const job of missing) {
+      if (tried.has(job.id)) continue;
+      tried.set(job.id, job.ts);
+      pending.set(job.id, job);
+    }
+    options.onPending(new Set(pending.keys()));
+    void drain();
+  };
+
+  const retry = (job: VideoPollJob) => {
+    if (signal.aborted || pending.has(job.id) || isVideoJobExpired(job)) return;
+    if (!missing.some(item => item.id === job.id && item.ts === job.ts)) return;
+    pending.set(job.id, job);
+    options.onPending(new Set(pending.keys()));
+    void drain();
+  };
+  return {setJobs, retry, stop: () => controller.abort()};
 }
 
 export function videoPollBackoffMs(
@@ -219,7 +291,7 @@ export function createVideoPoller(options: VideoPollerOptions) {
                 : latest.progress,
             credit:
               typeof response.usage?.credit === 'number' &&
-              Number.isFinite(response.usage.credit)
+              Number.isFinite(response.usage.credit) && response.usage.credit >= 0
                 ? response.usage.credit
                 : latest.credit,
             seconds:

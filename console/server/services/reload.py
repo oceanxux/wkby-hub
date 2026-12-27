@@ -2,14 +2,9 @@
 
 背景
 ----
-workbuddy2api 只在进程启动时读取 config.json 与扫描 auths/ 目录
-（见 cmd/server/main.go：auth.LoadDir + p.SyncToDir + 各 SetXxx 注入），
-之后不再重读，也不处理 SIGHUP。因此任何影响这两者的改动都必须重启容器。
-
-**一处例外**（上游 2026-09-18 起）：auths 目录加了热加载——每 5 秒轮询目录指纹，
-凭证文件增删改会自动重新加载，那时不必重启（见其 internal/pool/watch.go）。
-但 **config.json 仍然只读一次**，所以改配置依旧必须重启；账号相关的改动我们
-照旧触发一次重启，好处是新旧上游都能立即生效（新版不必等那 5 秒轮询）。
+新版上游会轮询 auths/ 和 config.json 的代理线路表（约 5 秒）。Docker 单文件
+挂载看不到原子替换后的新配置，线路变更仍需重启。其余上游配置一般只在进程
+启动时读取，保存后照常重启。
 
 为什么可以直接自动重启
 --------------------
@@ -23,11 +18,14 @@ workbuddy2api 只在进程启动时读取 config.json 与扫描 auths/ 目录
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import subprocess
 import time
+from pathlib import Path, PurePosixPath
 
-from .. import upstreamsvc
-from . import wb2api
+from .. import config, upstreamsvc
+from . import updater, wb2api
 
 logger = logging.getLogger('workbuddy.reload')
 
@@ -96,6 +94,9 @@ def request_restart(upstream: dict | None = None) -> bool:
     返回 False 表示没有运行中的事件循环，无法调度后台任务。
     """
     if upstream is not None:
+        # 同址独立目录由面板直接读取。即使误填了共享容器名，也不应重启默认组。
+        if upstreamsvc.uses_local_group_pool(upstream):
+            return False
         container = str(upstream.get('container') or '').strip()
         if not container:
             return False
@@ -121,6 +122,59 @@ def request_restart(upstream: dict | None = None) -> bool:
     return True
 
 
+def _proxy_config_mount() -> str:
+    """识别上游实际挂载。Compose 长短写法在 Docker 的 Mounts 中已统一。
+
+    宿主机部署可以比对 Source。管理端也在容器中时，同一个文件可能有三个
+    不同路径，所以还要认上游约定的目标路径。单文件挂载优先于外层目录挂载。
+    """
+    try:
+        proc = subprocess.run(
+            ['docker', 'inspect', '--type', 'container', '--format', '{{json .Mounts}}',
+             '--', config.WB2API_CONTAINER],
+            capture_output=True, check=True, timeout=4)
+        mounts = json.loads(proc.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 'unknown'
+    if not isinstance(mounts, list):
+        return 'unknown'
+    cfg = config.UPSTREAM_CONFIG.absolute()
+    directory = False
+    for mount in mounts:
+        if not isinstance(mount, dict):
+            continue
+        source = Path(str(mount.get('Source') or ''))
+        target = PurePosixPath(str(mount.get('Destination') or ''))
+        if source == cfg or target.as_posix() in ('/app/config.json', '/conf/config.json'):
+            return 'file'
+        if source == cfg.parent or target.as_posix() in ('/app', '/conf'):
+            directory = True
+    return 'directory' if directory else 'unknown'
+
+
+async def proxy_routes_changed() -> dict:
+    """线路表已落盘。只有上游单独挂载配置文件时才需要重新挂载（#594）。
+
+    探测不占用事件循环；真正调度必须回到事件循环（#419）。探测失败不盲目
+    重启，尤其不能把未挂 docker.sock 的目录挂载误报为重载失败。
+    """
+    mount = config.WB2API_CONFIG_MOUNT
+    if config.WB2API_MODE != 'docker' or mount == 'directory':
+        return {'reload_scheduled': False}
+    if mount == 'file':
+        if not await asyncio.to_thread(updater.can_control_docker):
+            return {'reload_scheduled': False, 'reload_hint': 'manual'}
+    else:
+        mount = await asyncio.to_thread(_proxy_config_mount)
+        if mount == 'unknown':
+            return {'reload_scheduled': False, 'reload_hint': 'unknown'}
+        if mount == 'directory':
+            return {'reload_scheduled': False}
+    if request_restart():
+        return {'reload_scheduled': True}
+    return {'reload_scheduled': False, 'reload_hint': 'manual'}
+
+
 async def _restart_container_bg(container: str) -> None:
     """分组容器的后台重启，结果照常记进 reload 状态（设置页可见）。"""
     ok, message = await wb2api.restart_container(container)
@@ -138,6 +192,8 @@ async def restart_now(upstream: dict | None = None) -> tuple[bool, str]:
     """
     if upstream is None:
         return await wb2api.restart_container()
+    if upstreamsvc.uses_local_group_pool(upstream):
+        return False, '该分组使用本地账号池，账号变更无需重启共享上游'
     container = str(upstream.get('container') or '').strip()
     if not container:
         return False, '该分组未配置容器名，无法从面板重启（账号改动由上游热加载自动收录）'
@@ -202,6 +258,8 @@ def request_reload_or_restart(uid: str, *, upstream: dict | None = None) -> bool
     返回 False 表示没有运行中的事件循环，调用方自行决定。
     """
     if upstream is not None:
+        if upstreamsvc.uses_local_group_pool(upstream):
+            return False
         return _request_group_reload(uid, upstream)
     global _reload_worker
     uid = str(uid or '').strip()

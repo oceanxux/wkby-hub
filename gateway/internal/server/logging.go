@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -96,6 +97,11 @@ type chatStatsReader struct {
 	cacheHit  int     // 末帧 usage.prompt_cache_hit_tokens（供 /v1/stats）
 	cacheMiss int     // 末帧 usage.prompt_cache_miss_tokens
 	cacheWr   int     // 末帧 usage.prompt_cache_write_tokens
+	// 流尾工具调用完整性观测：按调用累积 name 与 arguments 分片，收尾校验 JSON 是否截断。
+	toolArg   map[string]string
+	toolName  map[string]string
+	toolSeq   []string
+	lastToolK string
 	pend      []byte  // 已读未返回的行缓存
 }
 
@@ -126,6 +132,58 @@ func (s *chatStatsReader) CacheTokens() (hit, miss, write int) {
 	return s.cacheHit, s.cacheMiss, s.cacheWr
 }
 
+// noteToolCallDelta 累积一个 delta.tool_calls 分片的 name 与 arguments。
+func (s *chatStatsReader) noteToolCallDelta(raw json.RawMessage) {
+	var tc struct {
+		Index    *int   `json:"index"`
+		ID       string `json:"id"`
+		Function struct {
+			Name      string `json:"name"`
+			Arguments string `json:"arguments"`
+		} `json:"function"`
+	}
+	if json.Unmarshal(raw, &tc) != nil {
+		return
+	}
+	key := s.lastToolK
+	switch {
+	case tc.Index != nil:
+		key = "i:" + strconv.Itoa(*tc.Index)
+	case tc.ID != "":
+		key = "id:" + tc.ID
+	case key == "":
+		key = "i:0"
+	}
+	if s.toolArg == nil {
+		s.toolArg, s.toolName = map[string]string{}, map[string]string{}
+	}
+	if _, ok := s.toolArg[key]; !ok {
+		s.toolSeq = append(s.toolSeq, key)
+	}
+	if tc.Function.Name != "" && s.toolName[key] == "" {
+		s.toolName[key] = tc.Function.Name
+	}
+	s.toolArg[key] += tc.Function.Arguments
+	s.lastToolK = key
+}
+
+// IncompleteToolCalls 返回本流里「缺函数名，或参数不是完整 JSON」的工具调用标签。
+func (s *chatStatsReader) IncompleteToolCalls() []string {
+	var out []string
+	for _, k := range s.toolSeq {
+		a := strings.TrimSpace(s.toolArg[k])
+		if s.toolName[k] != "" && (a == "" || json.Valid([]byte(a))) {
+			continue
+		}
+		label := s.toolName[k]
+		if label == "" {
+			label = k
+		}
+		out = append(out, label)
+	}
+	return out
+}
+
 // parseSSELine 解析一行 "data: {...}"：首帧记 TTFB，含 usage 时采信精确 completion_tokens。
 func (s *chatStatsReader) parseSSELine(line string) {
 	line = strings.TrimRight(line, "\r\n")
@@ -141,6 +199,11 @@ func (s *chatStatsReader) parseSSELine(line string) {
 		s.ttfb = time.Since(s.start)
 	}
 	var chunk struct {
+		Choices []struct {
+			Delta struct {
+				ToolCalls []json.RawMessage `json:"tool_calls"`
+			} `json:"delta"`
+		} `json:"choices"`
 		Usage *struct {
 			CompletionTokens int      `json:"completion_tokens"`
 			PromptTokens     int      `json:"prompt_tokens"`
@@ -151,7 +214,15 @@ func (s *chatStatsReader) parseSSELine(line string) {
 			PromptCacheWriteTokens int `json:"prompt_cache_write_tokens"`
 		} `json:"usage"`
 	}
-	if json.Unmarshal([]byte(payload), &chunk) != nil || chunk.Usage == nil {
+	if json.Unmarshal([]byte(payload), &chunk) != nil {
+		return
+	}
+	for _, c := range chunk.Choices {
+		for _, raw := range c.Delta.ToolCalls {
+			s.noteToolCallDelta(raw)
+		}
+	}
+	if chunk.Usage == nil {
 		return
 	}
 	s.hasUsage = true

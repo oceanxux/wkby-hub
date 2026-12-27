@@ -28,8 +28,8 @@ from .routers import (
     watchdog as watchdog_router,
 )
 from .services import (
-    accountlog, accountrisk, autoupdate, cooling, dailyplan, dbmaintenance, gatewaycors,
-    globalinit, modelrecovery, pgsync, renew, speedhealth, tasklog, taskrun, watchdog,
+    accountlog, accountrisk, autoupdate, cooling, creditqueue, dailyplan, dbmaintenance, gatewaycors,
+    globalinit, modelrecovery, pgsync, renew, speedhealth, tasklog, taskrun, watchdog, wecom,
 )
 
 # 最早时刻把标准输出/错误钉成 UTF-8：Windows 中文区域默认按 cp936 编码，日志里
@@ -109,6 +109,7 @@ def _start_services() -> None:
     # 每日任务计划（签到 / 领奖 / 做任务）：管理端自己的调度器，把「一键」动作
     # 做成每天到点自动跑。默认全部关闭，由用户在账号页显式开启（full 有风控风险）。
     dailyplan.start_scheduler()
+    creditqueue.start_scheduler()
     # 请求日志的「账号」回填（issue #69）：账号是上游选的、不在响应里回传，
     # 只能从它的容器日志里读出来再按时间对回去（见 accountlog 的说明）。
     accountlog.start_collector()
@@ -118,6 +119,8 @@ def _start_services() -> None:
     # 上游网页改版监控：抓结构指纹 → 变化时 LLM 判读 / 查活动补偿 → 邮件上报。
     # 默认关闭；邮件启用前会先探 SMTP 出口（出口不通就不给开）。
     watchdog.start_scheduler()
+    # 账号需重登提醒独立于网页改版监控，不增加账号探测请求。
+    wecom.start_scheduler()
     # 自动更新：按「设置 → 更新」里的开关与时间窗定时检测并执行一键更新。
     # 默认关闭；真正的更新仍走 updater.start_update（与按钮同一条路）。
     autoupdate.start_scheduler()
@@ -134,9 +137,11 @@ async def _stop_services() -> None:
     modelrecovery.stop_scheduler()
     speedhealth.stop_scheduler()
     dailyplan.stop_scheduler()
+    await creditqueue.stop_scheduler()
     accountlog.stop_collector()
     pgsync.stop_scheduler()
     watchdog.stop_scheduler()
+    wecom.stop_scheduler()
     autoupdate.stop_scheduler()
     # 出站客户端是共享的（issue #144：Windows 上每次新建要 ~1 秒），
     # 退出时统一关掉，别把连接池与 SSL 上下文丢在原地。
@@ -189,7 +194,7 @@ def _warn_if_exposed() -> None:
 
 app = FastAPI(
     title='WorkBuddy Manager',
-    version='2.12.12',
+    version='2.13.2',
     lifespan=lifespan,
     # 生产环境默认关闭交互式文档与 OpenAPI 描述：
     # 它们会把管理接口全貌（路径、参数、结构）暴露给任何未认证访问者，
@@ -381,7 +386,7 @@ class GatewayCorsMiddleware:
                 headers.append((b'access-control-allow-origin', allow.encode('latin-1')))
                 if b'access-control-expose-headers' not in {k.lower() for k, _ in headers}:
                     headers.append((b'access-control-expose-headers',
-                                    b'x-trace-id,x-request-id'))
+                                    b'x-trace-id,x-request-id,retry-after'))
                 # Vary 必须**并进已有值**，不能「有就跳过」：下游可能已经带了
                 # `Vary: Accept-Encoding`（压缩中间件），跳过就等于没声明按 Origin
                 # 区分，共享缓存会把 A 来源的响应复用给 B 来源。
@@ -502,7 +507,7 @@ class ApiBodyLimitMiddleware:
 # 用**按路径段**判定而不是 `startswith('/v1')`：后者会把 `/v1foo` 也吃进来。
 GATEWAY_PATH_PREFIXES = ('/v1/', '/v2/')
 # 不带前缀的网关端点（精确匹配，避免误吃 `/responses-admin` 之类）
-GATEWAY_BARE_PATHS = ('/responses',)
+GATEWAY_BARE_PATHS = gatewaycors.BARE_API_PATHS
 
 
 def _is_gateway_path(path: str) -> bool:
@@ -639,16 +644,13 @@ async def cache_headers(request: Request, call_next):
     # 为什么放中间件而不是 current_user 里：那个函数是 FastAPI 依赖，只负责
     # **解析身份**，在它里面写响应会耦合出不必要的层，而且它被大量接口调用、
     # 有的还是只读的。中间件是唯一能看到「响应对象 + 请求状态」的地方。
-    if getattr(request.state, 'session_renew', False):
+    # 路由主动写入或清除 Cookie 时不得再追加续期响应，尤其是吊销会话。
+    if (getattr(request.state, 'session_renew', False)
+            and response.status_code < 400 and 'set-cookie' not in response.headers):
         try:
             token = request.cookies.get(config.COOKIE_NAME) or ''
-            cfg = security.load_users()
-            obj = security._unsign(token, cfg['secret']) or {}
-            username = str(obj.get('username') or '')
-            if username:
-                # orig 原样延续 —— 续期只推后**空闲截止**，不延长**总寿命**。
-                # role 传空：鉴权一律以用户表为准（载荷里的 role 仅作展示参考）。
-                fresh = security.issue_token(username, '', orig=int(obj.get('orig') or 0) or None)
+            fresh = security.renew_session(token)
+            if fresh:
                 response.set_cookie(
                     config.COOKIE_NAME, fresh,
                     max_age=config.SESSION_DAYS * 86400, httponly=True,
@@ -662,7 +664,7 @@ async def cache_headers(request: Request, call_next):
     if path.startswith('/_next/static/'):
         # 文件名含内容哈希，内容变了文件名就变，可长期强缓存
         response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
-    elif path.startswith(('/api/', '/v1/', '/v2/', '/healthz')):
+    elif path.startswith(('/api/', '/healthz')) or _is_gateway_path(path):
         response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate'
         response.headers['Pragma'] = 'no-cache'
     elif path.startswith('/favicon/') or path.endswith(('.png', '.ico', '.svg', '.woff2', '.webmanifest')):
