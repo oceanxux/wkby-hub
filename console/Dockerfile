@@ -99,7 +99,7 @@ FROM ${UPSTREAM_IMAGE} AS upstream
 #   web/out 已存在 → 直接用它（发布包与 CI 走这条，秒过）
 #   否则           → 容器内 npm ci + next build（git clone 走这条，
 #                    用户不必先自行构建前端）
-FROM node:22-alpine AS web-builder
+FROM --platform=$BUILDPLATFORM node:22-alpine AS web-builder
 
 WORKDIR /src
 
