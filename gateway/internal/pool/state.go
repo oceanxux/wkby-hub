@@ -352,7 +352,7 @@ func (p *Pool) availableUIDsLocked(realm string, health func(e *entry, now time.
 		if realm != "" && e.a.Realm() != realm {
 			continue
 		}
-		if !health(e, now) {
+		if !p.permitsLocked(e) || !health(e, now) {
 			continue
 		}
 		if p.inFlightFull(e) {
@@ -377,7 +377,7 @@ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
 		return nil
 	}
 	now := time.Now()
-	if !e.healthyForModel(now, model) {
+	if (p.singleAccount && p.primaryLocked(e.a.Realm()) != e) || !e.healthyForModel(now, model) {
 		return nil
 	}
 	if p.inFlightFull(e) {
@@ -385,7 +385,7 @@ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
 	}
 	// 保底积分（issue #364）：粘性号跌破阈值时也要让位，否则「一直用同一个号」
 	// 会把保底直接吃穿。返回 nil 后 handler 会解绑并重新选号。
-	if !p.creditFloorOKLocked(e) {
+	if !p.singleAccount && !p.creditFloorOKLocked(e) {
 		return nil
 	}
 	e.lastUsed = now
@@ -481,7 +481,7 @@ func (p *Pool) servableLocked(realm string) bool {
 		if p.inFlightFull(e) {
 			continue
 		}
-		if e.healthy(now) || e.modelExempt() {
+		if p.permitsLocked(e) && (e.healthy(now) || (!p.singleAccount && e.modelExempt())) {
 			return true
 		}
 	}
@@ -518,10 +518,11 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		RateLimitedModels: p.rateLimitedModelsLocked(e, now),
 		// 成本台账（P1-anti-monopoly）：每模型一行（modelCost 内 TTL 未过期的
 		// 条目），运维据此自查「为什么总选它」；只读遍历零风险，过期即消失。
-		ModelCosts: p.modelCostsStatusLocked(e, now),
-		Realm:      e.a.Realm(),
-		Nickname:   e.a.Nickname,
-		Credits:    e.credits,
+		ModelCosts:    p.modelCostsStatusLocked(e, now),
+		Realm:         e.a.Realm(),
+		Nickname:      e.a.Nickname,
+		Credits:       e.credits,
+		CreditReserve: e.a.CreditReserve,
 		// Cooling 口径含连败降权（degradeUntil）：降权期账号不可选，运维在 /status
 		// 应看到它处于非健康态（CoolRemaining 取三截止最远者，与 healthy 或门同口径）。
 		Cooling:          now.Before(e.until) || now.Before(e.breakerUntil) || now.Before(e.degradeUntil) || e.refreshRiskActive(now),

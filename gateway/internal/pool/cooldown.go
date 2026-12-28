@@ -255,7 +255,7 @@ func (p *Pool) CooldownSoftRate(uid string, base time.Duration, resetAt time.Tim
 // 调用方必须已持有 p.mu。
 func (p *Pool) cappedSoftUntilLocked(now, resetAt time.Time) time.Time {
 	cap := now.Add(p.softRateMaxOr())
-	if resetAt.After(cap) {
+	if !p.singleAccount && resetAt.After(cap) {
 		return cap
 	}
 	if resetAt.After(now) {

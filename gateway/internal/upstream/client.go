@@ -13,7 +13,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -924,6 +923,11 @@ type Client struct {
 	GlobalEnabled bool
 }
 
+const (
+	defaultChatBaseCN    = "https://copilot.tencent.com"
+	defaultBillingBaseCN = "https://www.codebuddy.cn"
+)
+
 // New 生产默认值。Transport 由 newTransport() 集中构造（连接层加固：禁 h2 /
 // TLS 握手超时 / 短 keepalive 探测，参数见 transport.go）。
 func New() *Client {
@@ -934,8 +938,8 @@ func New() *Client {
 		SanitizeFingerprints: true,
 		GzipBody:             true,
 		connPools:            newCredPools(true),
-		ChatBaseCN:           "https://copilot.tencent.com",
-		BillingBaseCN:        "https://www.codebuddy.cn",
+		ChatBaseCN:           defaultChatBaseCN,
+		BillingBaseCN:        defaultBillingBaseCN,
 	}
 }
 
@@ -1287,7 +1291,7 @@ func adoptNewerTokensFromDisk(a *auth.Auth) bool {
 	if a == nil || a.FilePath == "" {
 		return false
 	}
-	raw, err := os.ReadFile(a.FilePath)
+	raw, err := auth.ReadAuthFile(a.FilePath)
 	if err != nil {
 		return false
 	}
@@ -1295,18 +1299,7 @@ func adoptNewerTokensFromDisk(a *auth.Auth) bool {
 	if err != nil || disk.RefreshToken == "" {
 		return false
 	}
-	a.Lock()
-	changed := disk.RefreshToken != a.RefreshToken
-	if changed {
-		a.AccessToken = disk.AccessToken
-		a.RefreshToken = disk.RefreshToken
-		a.ExpiresAt = disk.ExpiresAt
-		if disk.Domain != "" {
-			a.Domain = disk.Domain
-		}
-	}
-	a.Unlock()
-	return changed
+	return a.AdoptNewerTokens(disk)
 }
 
 // refreshTokenCore 一次实际刷新：读 RT 快照 → 打上游 → 校验未变后写回。
@@ -1491,6 +1484,15 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte, clientIP string, meta Cha
 // 返回（错误透传语义 5755fe3：message 透传上游原文）。判定为 ErrNone 的响应
 // （理论上不存在，防御）err 为 nil，handler 按 respBody 自行兜底。
 func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byte, clientIP string, meta ChatMeta) (rc io.ReadCloser, status int, respBody []byte, err error) {
+	return c.chatStreamContext(ctx, a, body, clientIP, meta, false)
+}
+
+// ChatStreamOnce 在收到服务端响应后直接交给网关处理，不尝试其他路径。
+func (c *Client) ChatStreamOnce(ctx context.Context, a *auth.Auth, body []byte, clientIP string, meta ChatMeta) (io.ReadCloser, int, []byte, error) {
+	return c.chatStreamContext(ctx, a, body, clientIP, meta, true)
+}
+
+func (c *Client) chatStreamContext(ctx context.Context, a *auth.Auth, body []byte, clientIP string, meta ChatMeta, once bool) (rc io.ReadCloser, status int, respBody []byte, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1578,6 +1580,13 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 			// 上游不接受压缩请求体（issue #297 兜底）：改成未压缩重发**同一条路径**。
 			// 只重试一次，且只对 415 / 「解析失败」类 400 生效 —— 其他 4xx 是请求本身
 			// 的问题，重发只是多打一次上游。
+			if once {
+				ue := &Error{Kind: Classify(resp.StatusCode, string(raw)), Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
+				if d, ok := ParseRetryAfter(resp.Header); ok {
+					ue.RetryAfter = d
+				}
+				return nil, resp.StatusCode, raw, ue
+			}
 			if contentEncoding != "" && !gzipRetried &&
 				gzipUnsupported(resp.StatusCode, string(raw)) {
 				gzipRetried = true
@@ -2123,16 +2132,9 @@ func (c *Client) fetchEnterpriseModels(a *auth.Auth) ([]ModelInfo, error) {
 	return out, nil
 }
 
-// fetchV3Models 单路探测 /v3/config（CN/global 双域通用，按 chatBase 切 base）。
-// 解析口径与 parseGlobalModelNames 对象形态一致（data.models[].id 优先、disabled 剔除、
-// 全字段落 ModelInfo）；v3 独有的 contextWindow/agent modelTags 额外字段自然忽略。
-// CN 侧不按 agents[cli] 过滤（与 global 探测口径一致：v3 面取全量 models）——
-// 实测 CN v3 51 模型含大量非 cli 面模型，cli 过滤后与 console 口径才有可比性；
-// 但 mergeModelInfos 以 enterprise（已 cli 过滤）为 secondary 补缺，v3 全量条目中
-// 只有企业端点缺失的 id 会进并集，实际生效口径仍是「cli 面并集」。
-func (c *Client) fetchV3Models(a *auth.Auth) ([]ModelInfo, error) {
+func (c *Client) newV3Request(ctx context.Context, a *auth.Auth) (*http.Request, error) {
 	url := c.chatBase(a) + v3ConfigPath
-	req, err := http.NewRequest(http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -2144,6 +2146,21 @@ func (c *Client) fetchV3Models(a *auth.Auth) ([]ModelInfo, error) {
 		req.Header.Set("User-Agent", c.legacyCLIUA(a))
 	}
 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
+	return req, nil
+}
+
+// fetchV3Models 单路探测 /v3/config（CN/global 双域通用，按 chatBase 切 base）。
+// 解析口径与 parseGlobalModelNames 对象形态一致（data.models[].id 优先、disabled 剔除、
+// 全字段落 ModelInfo）；v3 独有的 contextWindow/agent modelTags 额外字段自然忽略。
+// CN 侧不按 agents[cli] 过滤（与 global 探测口径一致：v3 面取全量 models）——
+// 实测 CN v3 51 模型含大量非 cli 面模型，cli 过滤后与 console 口径才有可比性；
+// 但 mergeModelInfos 以 enterprise（已 cli 过滤）为 secondary 补缺，v3 全量条目中
+// 只有企业端点缺失的 id 会进并集，实际生效口径仍是「cli 面并集」。
+func (c *Client) fetchV3Models(a *auth.Auth) ([]ModelInfo, error) {
+	req, err := c.newV3Request(context.Background(), a)
+	if err != nil {
+		return nil, err
+	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return nil, err
@@ -2295,13 +2312,9 @@ type userResourceResp struct {
 	} `json:"Response"`
 }
 
-// getUserResourceBody 发 get-user-resource 请求并解析响应（两消费方共享：请求体构造
-// 与解析逻辑原本 100% 重复）。realm 感知继承 billingMeterPaths：global 账号打
-// workbuddy.ai /billing/meter/*（404 fallback /v2），CN 账号维持
-// /v2/billing/meter/get-user-resource（现状逐字，零回归）。
-func (c *Client) getUserResourceBody(a *auth.Auth) (*userResourceResp, error) {
+func userResourceRequestBody() map[string]any {
 	now := time.Now()
-	body := map[string]any{
+	return map[string]any{
 		"PageNumber":               1,
 		"PageSize":                 100,
 		"ProductCode":              "p_tcaca",
@@ -2309,6 +2322,14 @@ func (c *Client) getUserResourceBody(a *auth.Auth) (*userResourceResp, error) {
 		"PackageEndTimeRangeBegin": now.Format(packageEndLayout),
 		"PackageEndTimeRangeEnd":   now.Add(365 * 101 * 24 * time.Hour).Format(packageEndLayout),
 	}
+}
+
+// getUserResourceBody 发 get-user-resource 请求并解析响应（两消费方共享：请求体构造
+// 与解析逻辑原本 100% 重复）。realm 感知继承 billingMeterPaths：global 账号打
+// workbuddy.ai /billing/meter/*（404 fallback /v2），CN 账号维持
+// /v2/billing/meter/get-user-resource（现状逐字，零回归）。
+func (c *Client) getUserResourceBody(a *auth.Auth) (*userResourceResp, error) {
+	body := userResourceRequestBody()
 	data, err := c.billingMeterJSON(a, c.billingMeterPaths(a), http.MethodPost, body)
 	if err != nil {
 		return nil, err

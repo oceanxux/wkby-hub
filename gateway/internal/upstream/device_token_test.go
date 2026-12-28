@@ -137,11 +137,11 @@ func TestDeviceTokenFromConfigOrFile_Overrides(t *testing.T) {
 	}
 }
 
-// TestDeviceTokenFileTooLarge 文件超过 4KB 上限时忽略不注入。
+// TestDeviceTokenFileTooLarge 文件超过 64KiB 上限时忽略不注入。
 func TestDeviceTokenFileTooLarge(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "device_token")
-	if err := os.WriteFile(fp, []byte(strings.Repeat("x", 5000)), 0o600); err != nil {
+	if err := os.WriteFile(fp, []byte(strings.Repeat("x", DeviceTokenMaxLen+1024)), 0o600); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
 	save := resetDeviceTokenFileCache(fp)
@@ -153,11 +153,11 @@ func TestDeviceTokenFileTooLarge(t *testing.T) {
 	}
 }
 
-// TestDeviceTokenFileAcceptsRealV3Length 真机 v3 令牌 1.2–1.3KB，不能被旧的 1KB 上限拒绝；
+// TestDeviceTokenFileAcceptsRealV3Length 真机 v3 令牌可达 30KB，不能被旧的 1KB/4KB 上限拒绝；
 // 含控制字符/内部换行的内容必须拒绝（防头注入）。
 func TestDeviceTokenFileAcceptsRealV3Length(t *testing.T) {
 	dir := t.TempDir()
-	longTok := "v3:" + strings.Repeat("a", 1246)
+	longTok := "v3:" + strings.Repeat("a", 30000)
 	cases := []struct {
 		name string
 		body string

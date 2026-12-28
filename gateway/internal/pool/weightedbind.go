@@ -42,7 +42,7 @@ func (p *Pool) WeightedPickAmong(candidates []string, model string) string {
 	var maxCredits int64
 	for _, uid := range candidates {
 		e, found := p.byUID[uid]
-		if !found || !e.healthyForModel(now, model) {
+		if !found || !p.permitsLocked(e) || !e.healthyForModel(now, model) {
 			continue
 		}
 		live = append(live, e)

@@ -24,9 +24,16 @@ var (
 // 1 分钟一次 stat+read（上限 4KB）开销可忽略。
 const deviceTokenFileTTL = time.Minute
 
-// DeviceTokenMaxLen token 文件最大字节数。真机 v3 令牌实测 1.2–1.3KB（超过 1KB），
-// 取社区口径 4KB 上限；更大视为异常忽略（不是 token 内容 / 文件被误用）。
-const DeviceTokenMaxLen = 4096
+// DeviceTokenMaxLen token 文件最大字节数（默认 64KiB）。真机 5.13.x v3 令牌随软件清单
+// 体量可达 22–30KB（干净机器约 1.2KB），默认 64KiB 避免误拒真令牌；可通过 SetDeviceTokenMaxLen 覆盖。
+var DeviceTokenMaxLen = 65536
+
+// SetDeviceTokenMaxLen 运行时覆盖令牌长度上限。n<=0 忽略，保持内置默认。
+func (c *Client) SetDeviceTokenMaxLen(n int) {
+	if n > 0 {
+		DeviceTokenMaxLen = n
+	}
+}
 
 // deviceTokenFileCache 缓存 device token 文件读取结果（path → token+读取时刻）。
 type deviceTokenFileCache struct {

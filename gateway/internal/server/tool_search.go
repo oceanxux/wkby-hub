@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -19,6 +20,7 @@ import (
 
 // toolSearchRequest /v1/tools/search 入站请求体。
 type toolSearchRequest struct {
+	Realm          string   `json:"realm"`
 	Query          string   `json:"query"`
 	MaxResults     int      `json:"max_results"`
 	AllowedDomains []string `json:"allowed_domains"`
@@ -33,22 +35,36 @@ type toolSearchRequest struct {
 // 持续 15001 的号会被后续请求反复冷却，自然收敛到“全天不可用”。
 const toolSearchQuotaCooldown = 10 * time.Minute
 
-// toolSearch handler：POST /v1/tools/search
-//
-// 选号语义（与 chatCompletions 的关键差异）：
-//   - **不走会话粘性**：搜索无上下文，粘住单号会把该号的 15001 搜索日配额打穿。
-//     每次请求纯轮换（PickExcludingForRealm，reqModel="" → 无模型豁免维度）。
-//   - realm 支持：请求体 model 字段可带 "[cn:]" / "[global:]" 前缀（与 chat 同协议，
-//     可选；不传则全池）。
-//   - 15001（quota_web_search）→ 账号软冷却 + 换号重试；全部号配额耗尽 → 429 透传。
-//   - global realm：上游无公开 agenttool 域，选到 global 号即跳过（不试错）。
+// Scoped searches require the same realm in both the path and the request.
+// Older servers do not have the scoped route, so a rolling update cannot
+// silently turn a restricted search into an unrestricted one.
+func setSearchAccount(w http.ResponseWriter, r *http.Request, uid string) {
+	const header = "X-WB-Group-Account"
+	w.Header().Del(header)
+	if r.Header.Get("X-WB-Want-Account") != "1" || uid == "" {
+		return
+	}
+	short := logfmt.UID8(uid)
+	for _, c := range short {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
+			return
+		}
+	}
+	w.Header().Set(header, short)
+}
+
 func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	var req toolSearchRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{
-			"error": "invalid request body: " + err.Error(),
-		})
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(&req); err != nil || dec.Decode(new(any)) != io.EOF {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request body"})
+		return
+	}
+	route := r.PathValue("realm")
+	single := h.cfg.Pool.SingleAccountEnabled() || route != "" || r.Header.Get("X-WB-Search-Attempts") == "1"
+	if (req.Realm != "" && req.Realm != "cn" && req.Realm != "global") || (route != "" && route != req.Realm) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid or inconsistent search realm"})
 		return
 	}
 	req.Query = strings.TrimSpace(req.Query)
@@ -92,26 +108,48 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	tried := map[string]bool{}
+	var guard creditChecks
 	var lastBody string
 	var lastStatus int
 	quotaExhausted := 0 // 15001 计数：全部号配额耗尽时末端语义化
 
 	for i := 0; i < h.cfg.MaxRotate; i++ {
-		acct := h.cfg.Pool.PickExcludingForRealm(tried, "", "") // 无模型、无粘性、纯轮换
+		acct := h.cfg.Pool.PickExcludingForRealm(tried, "", req.Realm)
 		if acct == nil {
 			break
 		}
 		// realm 由账号本身决定（agentToolSearchBase 分域），CN/global 都可搜。
 		tried[acct.UID] = true
-		if !h.cfg.Pool.Acquire(acct.UID) {
-			continue // 在途满：换号
+		var resp *upstream.AgentToolSearchResponse
+		var err error
+		if !guard.submit(r.Context(), h, acct, true, "", func() {
+			setSearchAccount(w, r, acct.UID)
+			resp, err = h.cfg.Upstream.AgentToolSearch(r.Context(), acct, upReq)
+		}) {
+			if h.cfg.Pool.SingleAccountEnabled() || !guard.more(r.Context()) {
+				break
+			}
+			if acct.CreditReserve > 0 {
+				i--
+			}
+			continue
 		}
-
-		resp, err := h.cfg.Upstream.AgentToolSearch(r.Context(), acct, upReq)
-		h.cfg.Pool.Release(acct.UID)
 
 		var uerr *upstream.Error
 		if errors.As(err, &uerr) {
+			// A scoped client must see provider throttling and credential failures.
+			if single || h.cfg.Pool.SingleAccountEnabled() {
+				h.applyErrorPolicy(acct.UID, uerr.Kind, uerr.Msg, "", uerr)
+				h.singleRetryAfter(w, req.Realm, "")
+				status := uerr.Status
+				if uerr.Kind == upstream.ErrSoftRate {
+					status = http.StatusTooManyRequests
+				} else if status < 400 || status > 599 {
+					status = http.StatusBadGateway
+				}
+				writeJSON(w, status, map[string]any{"error": "search request was rejected"})
+				return
+			}
 			lastStatus = uerr.Status
 			lastBody = uerr.Msg
 			switch uerr.Kind {
@@ -137,7 +175,7 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil {
 			// 非分类错误（marshal 等本地问题）：透传 500。
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "web search failed"})
 			return
 		}
 
@@ -151,8 +189,17 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 				// 固定时长软冷却（不走 CooldownSoftRate 的 streak 退避：搜索配额
 				// 与请求频率无关，固定 10 分钟即语义；恢复由上游日重置或冷却到期）。
 				h.cfg.Pool.Cooldown(acct.UID, pool.CoolSoft, toolSearchQuotaCooldown, "15001 web search quota")
+				if single || h.cfg.Pool.SingleAccountEnabled() {
+					h.singleRetryAfter(w, req.Realm, "")
+					writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "web search quota exhausted", "code": 15001})
+					return
+				}
 				log.Printf("INFO: [server] search quota exhausted acct=%s, rotating", logfmt.Label(acct.UID, acct.Nickname))
 				continue
+			}
+			if single || h.cfg.Pool.SingleAccountEnabled() {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "web search failed", "code": resp.Code})
+				return
 			}
 			// 其他业务码：原样透传（与 chat 的 error-passthrough 同哲学）。
 			writeJSON(w, http.StatusOK, resp)
@@ -168,6 +215,10 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if guard.denied > 0 && quotaExhausted == 0 && lastStatus == 0 && lastBody == "" {
+		reserveUnavailable(w)
+		return
+	}
 	// 轮转结束仍无成功。
 	if quotaExhausted > 0 {
 		// 全池搜索配额耗尽：429 + 语义化提示（DSH 插件按此提示用户）。
@@ -179,6 +230,7 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	h.singleRetryAfter(w, req.Realm, "")
 	status := http.StatusServiceUnavailable
 	if lastStatus >= 400 {
 		status = lastStatus

@@ -12,10 +12,12 @@ import (
 )
 
 type Pool struct {
-	mu      sync.RWMutex
-	byUID   map[string]*entry
-	stateFp string
-	dirty   atomic.Bool // 内存有变更待落盘
+	mu            sync.RWMutex
+	byUID         map[string]*entry
+	singleAccount bool
+	primary       map[string]string // 按版本固定的 UID，与持久化状态一起恢复
+	stateFp       string
+	dirty         atomic.Bool // 内存有变更待落盘
 	// store 池状态快照镜像（redisstore.Store）；nil = 无需镜像（未配置 Redis / Noop 之外也可能 nil）。
 	// SaveState/LoadState 经它接线，与本地 state.json 并存作启动恢复备份。
 	store StoreSnapshotter
@@ -233,8 +235,13 @@ func (p *Pool) SetMaxInFlightGlobal(n int) {
 }
 
 // inFlightLimit 报告账号的生效在途上限（global 分档优先，回落 maxInFlight）；
-// 0 = 不限。调用方需已持 p.mu（或快照过 limit，见 Acquire 注释）。
+// 0 = 不限。调用方需已持 p.mu。启用保留积分的账号单独限制为 1。
 func (p *Pool) inFlightLimit(e *entry) int {
+	// Serialize protected generations within this process. A later request
+	// must not be admitted against the same concurrent balance check.
+	if e.a.CreditReserve > 0 {
+		return 1
+	}
 	if p.maxInFlightGlobal > 0 && e.a.Realm() == "global" {
 		return p.maxInFlightGlobal
 	}
@@ -253,26 +260,37 @@ func (p *Pool) SetStore(s StoreSnapshotter) {
 // 名额用 entry.inFlight 原子自增，满额返回 false。上限按账号 realm 分档
 // （global 档 maxInFlightGlobal，P1-1；未设置回落 maxInFlight）。
 func (p *Pool) Acquire(uid string) bool {
+	return p.acquire(uid, nil) != nil
+}
+
+// Lease couples the reservation to the selected account and its actual entry.
+// Removing and re-adding a UID cannot charge the replacement for an old release.
+func (p *Pool) Lease(a *auth.Auth) func() {
+	e := p.acquire(a.UID, a)
+	if e == nil {
+		return nil
+	}
+	return sync.OnceFunc(e.release)
+}
+
+func (p *Pool) acquire(uid string, selected *auth.Auth) *entry {
 	p.mu.RLock()
-	e, ok := p.byUID[uid]
-	if !ok {
-		p.mu.RUnlock()
-		return false
+	defer p.mu.RUnlock()
+	e := p.byUID[uid]
+	if e == nil || selected != nil && e.a != selected {
+		return nil
+	}
+	if p.singleAccount && (p.primaryLocked(e.a.Realm()) != e || !e.healthy(time.Now())) {
+		return nil
 	}
 	limit := p.inFlightLimit(e)
-	p.mu.RUnlock()
-	if limit <= 0 {
-		// 不限：计数仍累加（供状态观测），但永不拒绝。
-		e.inFlight.Add(1)
-		return true
-	}
 	for {
 		cur := e.inFlight.Load()
-		if cur >= int64(limit) {
-			return false
+		if limit > 0 && cur >= int64(limit) {
+			return nil
 		}
 		if e.inFlight.CompareAndSwap(cur, cur+1) {
-			return true
+			return e
 		}
 	}
 }
@@ -285,6 +303,10 @@ func (p *Pool) Release(uid string) {
 	if !ok {
 		return
 	}
+	e.release()
+}
+
+func (e *entry) release() {
 	for {
 		cur := e.inFlight.Load()
 		if cur <= 0 {
@@ -325,11 +347,18 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
 	for uid := range p.byUID {
 		if !seen[uid] {
 			delete(p.byUID, uid)
+			for realm, primary := range p.primary {
+				if primary == uid {
+					delete(p.primary, realm)
+				}
+			}
 			changed = true
 		}
 	}
 	if changed {
 		p.saveLocked()
+	} else {
+		p.ensureInitialStateLocked()
 	}
 }
 

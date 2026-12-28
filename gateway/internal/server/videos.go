@@ -409,7 +409,9 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 	st := &chatStat{start: start, model: bare, mode: "video", toks: -1}
 	defer st.done()
 	tried := map[string]bool{}
+	var guard creditChecks
 	var lastErr error
+	single := h.cfg.Pool.SingleAccountEnabled()
 	for attempt := 0; attempt < videoAttempts; attempt++ {
 		if r.Context().Err() != nil {
 			lastErr = r.Context().Err()
@@ -421,9 +423,18 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		tried[a.UID] = true
-		st.uid, st.nick, st.line = a.UID, a.Nickname, a.ProxyName
+		var data []byte
+		if !guard.submit(r.Context(), h, a, false, bare, func() {
+			st.uid, st.nick, st.line = a.UID, a.Nickname, a.ProxyName
 
-		data, err := h.cfg.Upstream.VideoGenerationsContext(r.Context(), a, json.RawMessage(out))
+			data, err = h.cfg.Upstream.VideoGenerationsContext(r.Context(), a, json.RawMessage(out))
+		}) {
+			if single || h.cfg.Pool.SingleAccountEnabled() || !guard.more(r.Context()) {
+				break
+			}
+			attempt-- // No submission was attempted.
+			continue
+		}
 		if err != nil {
 			lastErr = err
 			var ue *upstream.Error
@@ -439,6 +450,9 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			log.Printf("videos %s model=%s attempt=%d: %v", logfmt.Label(a.UID, a.Nickname), bare, attempt+1, err)
+			if single || h.cfg.Pool.SingleAccountEnabled() {
+				break
+			}
 			continue
 		}
 
@@ -446,6 +460,9 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 		if taskID == "" {
 			lastErr = fmt.Errorf("上游提交回执缺少任务 id：%s", clipText(string(data), 200))
 			log.Printf("videos %s model=%s: %v", logfmt.Label(a.UID, a.Nickname), bare, lastErr)
+			if single || h.cfg.Pool.SingleAccountEnabled() {
+				break
+			}
 			continue
 		}
 		h.cfg.Pool.NoteSuccess(a.UID)
@@ -497,8 +514,15 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 
 	status, code := http.StatusBadGateway, "upstream_error"
 	var ue *upstream.Error
+	if guard.denied > 0 && lastErr == nil {
+		st.status = http.StatusServiceUnavailable
+		st.reserveDenied = true
+		reserveUnavailable(w)
+		return
+	}
 	switch {
-	case len(tried) == 0:
+	case len(tried) == 0 || lastErr == nil:
+		h.singleRetryAfter(w, realm, bare)
 		status, code = http.StatusServiceUnavailable, "no_account"
 		if lastErr == nil {
 			lastErr = fmt.Errorf("没有可用的 %s 账号（视频只在 %s 域出片）", realm, realm)
@@ -510,6 +534,9 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 		st.status = status
 	}
 	log.Printf("videos model=%s realm=%s: 提交全部失败（%d 个账号）：%v", bare, realm, len(tried), lastErr)
+	if single {
+		h.singleRetryAfter(w, realm, bare)
+	}
 	writeOpenAIError(w, status, code, lastErr.Error())
 }
 

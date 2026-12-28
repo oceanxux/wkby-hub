@@ -141,6 +141,7 @@ func (p *Pool) load() {
 		return
 	}
 	p.applyAccountsLocked(sf.Accounts)
+	p.primary = sf.Primary
 }
 
 // applyAccountsLocked 用持久化账号状态覆盖/插入 byUID（placeholder 凭证，Add 时换全）。
@@ -263,6 +264,57 @@ func (p *Pool) adoptSnapshot(s snapshot) {
 func (p *Pool) applySnapshotLocked(s snapshot) {
 	p.byUID = map[string]*entry{}
 	p.applyAccountsLocked(s.Accounts)
+	p.primary = s.Primary
+}
+
+// ensureInitialStateLocked 为首次有账号的池发布真实的本地快照（#598）。
+// SyncToDir 在本地与 Redis 恢复之后执行，空池稍后热加载也走这里。
+// 新增凭证不置 dirty，首次使用前可能一直没有 state.json；原生 Windows
+// 的强制退出也不会触发 Flush。这里只补缺，不更改已有文件或 Redis 快照。
+func (p *Pool) ensureInitialStateLocked() {
+	if p.stateFp == "" || len(p.byUID) == 0 {
+		return
+	}
+	if _, err := os.Lstat(p.stateFp); err == nil {
+		return
+	} else if !os.IsNotExist(err) {
+		p.notePersistFail(err)
+		return
+	}
+	if err := publishInitialState(p.stateFp, p.stateOverviewLocked()); err != nil {
+		p.notePersistFail(err)
+	}
+}
+
+// 先写完临时文件，再用同目录硬链接原子发布。若已有其他写入者抢先落盘，
+// Link 不会像 Rename 一样覆盖对方的快照；文件系统不支持时保留常规落盘路径。
+func publishInitialState(path string, sf stateFile) error {
+	raw, err := json.MarshalIndent(sf, "", "  ")
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".initial-state-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(raw); err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	if err = os.Link(f.Name(), path); os.IsExist(err) {
+		return nil
+	}
+	return err
 }
 
 // saveLocked 把内存状态原子落盘（tmp + rename），并 fire-and-forget 镜像一份快照
@@ -357,6 +409,14 @@ func cooledReasonLocked(e *entry, now time.Time) (coolKind CoolKind, reason stri
 func (p *Pool) stateOverviewLocked() stateFile {
 	now := time.Now()
 	sf := stateFile{Accounts: map[string]stateAccount{}}
+	for _, realm := range []string{"cn", "global"} {
+		if uid := p.primary[realm]; uid != "" {
+			if sf.Primary == nil {
+				sf.Primary = make(map[string]string)
+			}
+			sf.Primary[realm] = uid
+		}
+	}
 	for uid, e := range p.byUID {
 		// 模型级冷却落盘（复用既有落盘循环，不新增遍历）。只写 Until 在未来的条目，
 		// 与恢复时过期过滤同口径——落盘即清理，避免 state.json 残留已过期条目。

@@ -73,7 +73,9 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 	st := &chatStat{start: start, model: bare, mode: imageMode(edit), toks: -1}
 	defer st.done()
 	tried := map[string]bool{}
+	var guard creditChecks
 	var lastErr error
+	single := h.cfg.Pool.SingleAccountEnabled()
 	for attempt := 0; attempt < imageAttempts; attempt++ {
 		if r.Context().Err() != nil {
 			lastErr = r.Context().Err()
@@ -85,13 +87,21 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 			break
 		}
 		tried[a.UID] = true
-		st.uid, st.nick, st.line = a.UID, a.Nickname, a.ProxyName
-
 		var data []byte
-		if edit {
-			data, err = h.cfg.Upstream.ImageEditsContext(r.Context(), a, json.RawMessage(out))
-		} else {
-			data, err = h.cfg.Upstream.ImageGenerationsContext(r.Context(), a, json.RawMessage(out))
+		if !guard.submit(r.Context(), h, a, false, bare, func() {
+			st.uid, st.nick, st.line = a.UID, a.Nickname, a.ProxyName
+
+			if edit {
+				data, err = h.cfg.Upstream.ImageEditsContext(r.Context(), a, json.RawMessage(out))
+			} else {
+				data, err = h.cfg.Upstream.ImageGenerationsContext(r.Context(), a, json.RawMessage(out))
+			}
+		}) {
+			if single || h.cfg.Pool.SingleAccountEnabled() || !guard.more(r.Context()) {
+				break
+			}
+			attempt-- // No submission was attempted.
+			continue
 		}
 		if err != nil {
 			lastErr = err
@@ -108,6 +118,9 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 				}
 			}
 			log.Printf("images %s model=%s attempt=%d: %v", logfmt.Label(a.UID, a.Nickname), bare, attempt+1, err)
+			if single || h.cfg.Pool.SingleAccountEnabled() {
+				break
+			}
 			continue
 		}
 		h.cfg.Pool.NoteSuccess(a.UID)
@@ -124,8 +137,15 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 
 	status, code := http.StatusBadGateway, "upstream_error"
 	var ue *upstream.Error
+	if guard.denied > 0 && lastErr == nil {
+		st.status = http.StatusServiceUnavailable
+		st.reserveDenied = true
+		reserveUnavailable(w)
+		return
+	}
 	switch {
-	case len(tried) == 0:
+	case len(tried) == 0 || lastErr == nil:
+		h.singleRetryAfter(w, realm, bare)
 		status, code = http.StatusServiceUnavailable, "no_account"
 		if lastErr == nil {
 			lastErr = fmt.Errorf("没有可用的 %s 账号（图像只在 %s 域出图）", realm, realm)
@@ -137,6 +157,9 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 		st.status = status
 	}
 	log.Printf("images model=%s realm=%s: 全部尝试失败（%d 个账号）：%v", bare, realm, len(tried), lastErr)
+	if single {
+		h.singleRetryAfter(w, realm, bare)
+	}
 	writeOpenAIError(w, status, code, lastErr.Error())
 }
 

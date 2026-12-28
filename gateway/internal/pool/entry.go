@@ -37,6 +37,7 @@ type Status struct {
 	Realm         string             `json:"realm,omitempty"`
 	Nickname      string             `json:"nickname,omitempty"`
 	Credits       int64              `json:"credits"`
+	CreditReserve int64              `json:"credit_reserve"`
 	Cooling       bool               `json:"cooling"`
 	CoolKind      string             `json:"cool_kind,omitempty"`
 	CoolRemaining int64              `json:"cool_remaining_sec,omitempty"`
@@ -562,6 +563,7 @@ func (mc modelCooldown) effectiveUntil(now time.Time) time.Time {
 
 // stateFile 持久化格式。
 type stateFile struct {
+	Primary  map[string]string       `json:"primary_by_realm,omitempty"`
 	Accounts map[string]stateAccount `json:"accounts"`
 }
 

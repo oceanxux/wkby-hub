@@ -61,6 +61,9 @@ type Config struct {
 	PromptMode string
 	// PromptText custom 模式下注入的系统提示词文本（来自 config.PromptText）。
 	PromptText string
+	ModelRules *prompt.ModelRules
+	// PromptReload 仅在已启动配置文件监听时为真。运行状态只公开能力和失败标记。
+	PromptReload bool
 
 	// CrossRealm 裸模型跨域负载均衡模式："off"（默认，裸名走 cn）/ "merge"（双域合池）/ "cn_first"（国内优先溢出国际）。
 	CrossRealm string
@@ -248,6 +251,7 @@ func NewHandler(cfg Config) *Handler {
 	// agenttool web search 透传（0057）：与 chat 同鉴权面；账号池轮转 +
 	// 15001 搜索配额软冷却（见 tool_search.go）。
 	h.mux.HandleFunc("POST /v1/tools/search", h.withAuth(h.toolSearch))
+	h.mux.HandleFunc("POST /v1/tools/search/{realm}", h.withAuth(h.toolSearch))
 	h.mux.HandleFunc("GET /v1/models", h.withAuth(h.models))
 	h.mux.HandleFunc("GET /status", h.withAuth(h.status))
 	h.mux.HandleFunc("GET /v1/stats", h.withAuth(h.stats))
@@ -333,12 +337,15 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 	// realm_totals 按域分组的计数汇总（双 realm 并存时运维一眼看到各域可用性）：
 	// 只新增字段，既有 total/healthy/cooling/disabled/in_flight_full 汇总键不变（零回归）。
 	writeJSON(w, http.StatusOK, map[string]any{
-		"accounts":       h.cfg.Pool.List(),
-		"total":          total,
-		"healthy":        healthy,
-		"cooling":        cooling,
-		"disabled":       disabled,
-		"in_flight_full": inFlightFull,
+		"accounts":            h.cfg.Pool.List(),
+		"single_account":      h.cfg.Pool.SingleStatus(),
+		"prompt_reload":       h.cfg.PromptReload && h.cfg.ModelRules != nil,
+		"prompt_reload_error": h.cfg.PromptReload && h.cfg.ModelRules != nil && h.cfg.ModelRules.ReloadFailed(),
+		"total":               total,
+		"healthy":             healthy,
+		"cooling":             cooling,
+		"disabled":            disabled,
+		"in_flight_full":      inFlightFull,
 		"realm_totals": map[string]map[string]int{
 			"cn":     countsMapFrom(h.cfg.Pool.CountsDetailedForRealm("cn")),
 			"global": countsMapFrom(h.cfg.Pool.CountsDetailedForRealm("global")),
@@ -756,6 +763,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// bareModel 用于选号/粘性/账本/出站 body 重写（前缀是网关侧路由协议，上游只认裸名）。
 	// 裸名 → ("cn", 原串)，CN 现状零回归。
 	realm, bareModel, crossMode := h.ResolveEffectiveModel(peek.Model)
+	single := h.cfg.Pool.SingleAccountEnabled()
+	routeChanged := false
+	if single {
+		realm = h.cfg.Pool.SingleRealm(realm)
+		crossMode = ""
+	}
 
 	// 请求级统计：出口即打一行表格日志（任何路径都会走到）。
 	st := newChatStat(time.Now(), body, peek.Stream)
@@ -796,7 +809,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		stickyKey = session.StickyFallbackKey(body)
 	}
 	stickyUID := ""
-	if h.cfg.Session != nil && stickyKey != "" {
+	if !single && h.cfg.Session != nil && stickyKey != "" {
 		// 传给 ResolveForModel 的是**完整**模型名（peek.Model，含 realm 前缀）。
 		// 粘性命中校验走 injected AvailableForModel 闭包 → 闭包内部 resolveModel 剥前缀
 		// 得 realm+bare，再按 realm 过滤可用集合。若传已剥前缀的 bareModel，闭包对裸名
@@ -820,18 +833,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	reqHasImage := hasImagePart(body)
 
 	// 在途租约：成功选中即占名额；函数出口（含成功 return 与 panic）统一释放。
-	var heldUID string
-	defer func() {
-		if heldUID != "" {
-			h.cfg.Pool.Release(heldUID)
-		}
-	}()
+	var release func()
 	releaseHeld := func() {
-		if heldUID != "" {
-			h.cfg.Pool.Release(heldUID)
-			heldUID = ""
+		if release != nil {
+			release()
+			release = nil
 		}
 	}
+	defer releaseHeld()
 	// unbindSticky 解绑当前会话粘性号（stickyUID 非空时）。供「粘性号不可用/被抢」与 fail 共用。
 	// 幂等：stickyUID 已空则空操作；不会误解绑其他轮的绑定。仅当 Session != nil 时 stickyUID 才会非空。
 	unbindSticky := func() {
@@ -856,15 +865,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	//   - passthrough / append 非降级期：透传客户端原始 system（append 则再插一条网关 system）。
 	// 降级裁决：append 在降级期退化为 replace（Rewrite(Degraded)）——append 带
 	// 指纹原文重试是确定性再撞墙，replace 是一次性最小抢救（issue #129 设计 §4）。
+	promptMode, promptText := h.cfg.ModelRules.Resolve(peek.Model, bareModel, h.cfg.PromptMode, h.cfg.PromptText)
 	degradedApplied := false
 	// 11128 请求级抢救：把 system 文本搬进首条 user 只做一次（搬两次没有意义，
 	// 第二次仍被拦说明触发词在 user 侧或请求其它部分）。
 	systemMoved := false
-	if h.cfg.PromptMode == "custom" && h.cfg.PromptText != "" {
-		body = prompt.Rewrite(body, h.cfg.PromptText)
-	} else if h.cfg.PromptMode == "append" && h.cfg.PromptText != "" && !h.degrade.Active() {
-		body = prompt.Append(body, h.cfg.PromptText)
-	} else if (h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") && h.degrade.Active() {
+	if promptMode == "custom" && promptText != "" {
+		body = prompt.Rewrite(body, promptText)
+	} else if promptMode == "append" && promptText != "" && !h.degrade.Active() {
+		body = prompt.Append(body, promptText)
+	} else if (promptMode == "passthrough" || promptMode == "append") && h.degrade.Active() {
 		body = prompt.Rewrite(body, prompt.Degraded)
 		degradedApplied = true
 	}
@@ -939,13 +949,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		hotAccounts = h.largeExclusions(time.Now())
 	}
 
+	var guard creditChecks
 	modelBlocksCleared := false
 	for i := 0; i < h.cfg.MaxRotate; i++ {
 		// 选号：粘性号优先（PickByUIDForModel 已校验该模型可用性 + 在途未满），否则普通轮换。
 		var acct *auth.Auth
-		if stickyUID != "" && !(budgetMode && hotAccounts[stickyUID]) {
+		single = single || h.cfg.Pool.SingleAccountEnabled()
+		if single && len(tried) > 0 && !routeChanged {
+			break
+		}
+		if !single && stickyUID != "" && !(budgetMode && hotAccounts[stickyUID]) {
 			acct = h.cfg.Pool.PickByUIDForModel(stickyUID, bareModel)
 			if acct == nil || (realm != "" && acct.Realm() != realm) {
+				acct = nil
 				// 粘性号在当前模型不可用（冷却/占满/该模型被 6004 限额）或 realm 不符 → 解绑。
 				unbindSticky()
 			}
@@ -971,12 +987,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				acct = h.pickForEffectiveRealm(tried, bareModel, realm, crossMode)
 			}
 		}
-		// 记账在选号之后统一做：粘性路径同样要计数，否则「一直粘同一个号」永远不会
-		// 把预算用满，预算机制形同虚设（ResolveForModel 在无绑定时会预分配号，
-		// 首条请求走的就是粘性分支）。
-		if acct != nil && (rotateMode || budgetMode) {
-			h.noteLargeUse(acct.UID, time.Now())
-		}
 		if acct == nil {
 			// 自愈：全池被同一个模型挡死时，几乎都是上游**瞬时** 11102（模型注册表
 			// 抖动 / 灰度切换），而不是所有账号真的缺这个模型。6h 起的指数退避会把
@@ -989,7 +999,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 只要另一个 realm 还有账号，全池判据就永远非空，自愈永不触发；而本次请求
 			// 的 realm 池已被负缓存全挡，于是固定 503（换任何模型都一样，逐个被打成
 			// 负缓存）。realm 为空时该变体退化为全池语义，单 realm 部署行为不变。
-			if !modelBlocksCleared && bareModel != "" && len(h.cfg.Pool.AvailableUIDsForModelRealm(bareModel, realm)) == 0 {
+			if !single && guard.denied == 0 && !modelBlocksCleared && bareModel != "" && len(h.cfg.Pool.AvailableUIDsForModelRealm(bareModel, realm)) == 0 {
 				if n := h.cfg.Pool.ClearModelBlocks(bareModel); n > 0 {
 					modelBlocksCleared = true
 					tried = map[string]bool{}
@@ -1000,25 +1010,22 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			st.status = http.StatusServiceUnavailable
 			break
 		}
-		st.uid = acct.UID
-		// 同步昵称：请求流水行只写 uid8 时无法直观看是哪一号，昵称随本次选号带入日志行。
-		st.nick = acct.Nickname
 		tried[acct.UID] = true
 
 		// 占用在途名额：Pick 已跳过满额账号，此处 CAS 兜底并发抢名额的竞态。
-		if !h.cfg.Pool.Acquire(acct.UID) {
+		release = h.cfg.Pool.Lease(acct)
+		if release == nil {
 			// 若被抢的正是粘性号，立即解绑并回落普通轮换，避免下一轮仍撞同一个
 			// 满载粘性号再浪费一次粘性命中往返（语义与 fail()/粘性命中-nil 的解绑一致）。
 			if stickyUID != "" && acct.UID == stickyUID {
 				unbindSticky()
 			}
-			if !rotateBackoff(i, r.Context()) {
+			if single || !rotateBackoff(i, r.Context()) {
 				// 客户端已断连：换号重试无意义，终止轮转走末端错误透传。
 				break
 			}
 			continue // 最后一个名额被并发抢走 → 换号
 		}
-		heldUID = acct.UID
 
 		// token 临近过期 → 先 refresh（失败冷却换号）
 		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
@@ -1033,7 +1040,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					h.cfg.Pool.NoteError(acct.UID)
 				}
 				fail(acct.UID)
-				if !rotateBackoff(i, r.Context()) {
+				if single || !rotateBackoff(i, r.Context()) {
 					break // ctx 取消：终止轮转（refresh 失败换号退避，WAF P0-2）
 				}
 				continue
@@ -1045,6 +1052,21 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		if !guard.allow(r.Context(), h, acct, bareModel, body) {
+			fail(acct.UID)
+			if single || !guard.more(r.Context()) {
+				break
+			}
+			i-- // No generation was attempted.
+			continue
+		}
+		st.uid = acct.UID
+		// 同步昵称：请求流水行只写 uid8 时无法直观看是哪一号，昵称随本次选号带入日志行。
+		st.nick = acct.Nickname
+		if rotateMode || budgetMode {
+			h.noteLargeUse(acct.UID, time.Now())
+		}
+
 		// 客户端 IP 透传（仅 PassthroughIP 开启）：按请求取首段作为参数传入 ChatStream，
 		// 不再读写共享字段——并发请求各自携带独立 IP，互不串扰（issue：ClientIP 竞态）。
 		var clientIP string
@@ -1053,7 +1075,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		// 传 r.Context()：客户端断连/请求取消立即中断在途上游调用并释放租约，
 		// 不再让"幽灵请求"占满账号在途名额直到 IdleTimeout。
-		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta)
+		if !h.cfg.Pool.CanDispatch(acct, bareModel) {
+			fail(acct.UID)
+			break
+		}
+		single = single || h.cfg.Pool.SingleAccountEnabled()
+		dispatch := h.cfg.Upstream.ChatStreamContext
+		ctx := r.Context()
+		var trace dispatchTrace
+		if single {
+			dispatch = h.cfg.Upstream.ChatStreamOnce
+			ctx = trace.watch(ctx)
+		}
+		rc, status, respBody, terr := dispatch(ctx, acct, body, clientIP, chatMeta)
 		// 分类信封一次成型：upstream 已在错误路径返回 *upstream.Error（Kind +
 		// Retry-After 头解析，见 ChatStreamContext 注释）。传输层错误（非 *Error）走
 		// 抖动换号分支；防御分支（terr 为 nil 但 status>=400，如 ErrNone 兜底）回落
@@ -1069,9 +1103,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 上游 client 已打 transport error 日志。
 			st.status = http.StatusServiceUnavailable
 			lastErr = terr
+			if single && !routeChanged && i+1 < h.cfg.MaxRotate && status == 0 && r.Context().Err() == nil &&
+				trace.notConnected(terr) && h.cfg.Pool.ReplaceDisconnected(acct, bareModel, upstream.RouteNames()) {
+				routeChanged = true
+				realm = acct.Realm()
+				crossMode = ""
+				fail(acct.UID)
+				lastErr = nil
+				continue
+			}
 			h.cfg.Pool.NoteFailures(acct.UID)
 			fail(acct.UID)
-			if !rotateBackoff(i, r.Context()) {
+			if single || !rotateBackoff(i, r.Context()) {
 				break // ctx 取消：终止轮转（传输层错误换号退避，WAF P0-2）
 			}
 			continue
@@ -1089,8 +1132,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 请求级抢救（system 文本搬进首条 user），仍被拦就透传原始拒绝并
 			// 停止换号，避免同一报文连坐整个账号池。
 			if upstream.IsChannelCheck(string(respBody)) {
-				if kind == upstream.ErrAccountFault && !systemMoved &&
-					(h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") {
+				if !single && kind == upstream.ErrAccountFault && !systemMoved &&
+					(promptMode == "passthrough" || promptMode == "append") {
 					if moved, ok := prompt.MoveSystemToUser(body); ok {
 						body = moved
 						systemMoved = true
@@ -1112,7 +1155,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 降级重试同样退化为 replace——原文在场只会确定性再撞 400）。
 			// 第二次仍被拦（用户内容本身触发审核）→ 回内容防火墙错误（见下分支）。
 			// 内容问题非账号问题：applyErrorPolicy 不罚账号（见 ErrContentBlocked 分支）。
-			if kind == upstream.ErrContentBlocked && (h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") && !degradedApplied {
+			if !single && kind == upstream.ErrContentBlocked && (promptMode == "passthrough" || promptMode == "append") && !degradedApplied {
 				h.degrade.Trigger()
 				body = prompt.Rewrite(body, prompt.Degraded)
 				degradedApplied = true
@@ -1259,7 +1302,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if kind == upstream.ErrWafBlock && h.wafIP.noteWaf(acct.UID) {
 				break
 			}
-			if !rotateBackoff(i, r.Context()) {
+			if single || !rotateBackoff(i, r.Context()) {
 				break // ctx 取消：终止轮转（分类错误换号退避，WAF P0-2）
 			}
 			continue
@@ -1271,7 +1314,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 粘性跟随最终成功号：本轮成功的账号成为该会话的粘性绑定（覆盖旧绑定）。
 		// 若 sticky 号失败、轮换到别的号成功，这里把会话重绑到新号，多轮对话下一跳不再随机抽。
 		// 大请求同样绑定：轮换关闭时必须让它吃到前缀缓存，否则长上下文每轮都整段重算。
-		if stickyKey != "" && h.cfg.Session != nil && !rotateMode {
+		if !single && stickyKey != "" && h.cfg.Session != nil && !rotateMode {
 			h.cfg.Session.Bind(stickyKey, acct.UID)
 		}
 		if peek.Stream {
@@ -1355,6 +1398,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		fillStatFromUsage(st, resp)
 		return
 	}
+	if guard.denied > 0 && lastErr == nil {
+		st.status = http.StatusServiceUnavailable
+		st.reserveDenied = true
+		reserveUnavailable(w)
+		return
+	}
 	// 末端错误透传（error-passthrough）：上游返回的错误原样透传，不再规范化成固定文案。
 	//
 	// 背景：此前把上游原始错误文本统一改写，防账号 UID / 上游内部错误码（11128 / 12153 /
@@ -1406,6 +1455,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if ue.Kind == upstream.ErrSoftRate && strings.TrimSpace(earliestRateBody) != "" {
 			msg = strings.TrimSpace(earliestRateBody)
 			hint = h.hintOf(ue.Kind, earliestRateBody, bareModel, reqHasImage, ue)
+		}
+	}
+	if single {
+		h.singleRetryAfter(w, realm, bareModel)
+		if ue != nil {
+			if ue.RetryAfter > 0 && status == http.StatusTooManyRequests && w.Header().Get("Retry-After") == "" {
+				w.Header().Set("Retry-After", fmt.Sprint(int64((ue.RetryAfter-1)/time.Second)+1))
+			}
+			switch ue.Kind {
+			case upstream.ErrAuthRejected, upstream.ErrSessionDead:
+				msg = "Account authorization failed. Check the account login in the manager."
+			case upstream.ErrSoftRate:
+				msg = "The active account is rate limited. Please wait before retrying."
+			}
 		}
 	}
 	writeOpenAIErrorHint(w, status, code, msg, hint)
@@ -1901,6 +1964,9 @@ func (h *Handler) hasUntriedAvailable(tried map[string]bool, bareModel, realm st
 }
 
 func (h *Handler) pickForEffectiveRealm(tried map[string]bool, bareModel, realm, crossMode string) *auth.Auth {
+	if h.cfg.Pool.SingleAccountEnabled() {
+		return h.cfg.Pool.PickExcludingForRealm(tried, bareModel, realm)
+	}
 	if crossMode == "cn_first" {
 		if h.hasUntriedAvailable(tried, bareModel, "cn") {
 			if acct := h.cfg.Pool.PickExcludingForRealm(tried, bareModel, "cn"); acct != nil {

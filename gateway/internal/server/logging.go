@@ -49,7 +49,8 @@ type chatStat struct {
 	// task 视频任务号；异步提交与后续轮询日志靠它串起来。
 	task string
 
-	logged bool
+	logged        bool
+	reserveDenied bool // no upstream operation to correlate with a panel request
 }
 
 // newChatStat 以请求进入 handler 的时刻为起点构造统计对象；toks 默认 -1（usage 缺失）。
@@ -71,6 +72,12 @@ func (s *chatStat) done() {
 	}
 	s.logged = true
 	total := time.Since(s.start)
+	if s.reserveDenied {
+		// The panel records these rejections without deferred log matching.
+		// A row here could fill in another request of the same model/second.
+		recordChatMetric(s, total)
+		return
+	}
 	switch s.mode {
 	case "image", "edit", "video":
 		logMediaRow(total, s)
