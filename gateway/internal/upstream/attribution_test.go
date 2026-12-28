@@ -81,11 +81,11 @@ func TestAttributionIncludesIDEVersion(t *testing.T) {
 			t.Errorf("%s = %q want %q", tc.header, got, tc.want)
 		}
 	}
-	// X-IDE-Version 缺省（client_version 空）= 内置默认 5.12.5，且四头齐全。
+	// X-IDE-Version 缺省（client_version 空）= 内置默认 5.13.4，且四头齐全。
 	c2 := &Client{ClientName: "WorkBuddy"}
 	h2 := chatHeadersReq(t, c2, a, "")
-	if got := h2.Get("X-IDE-Version"); got != "5.12.5" {
-		t.Errorf("X-IDE-Version = %q want %q (default)", got, "5.12.5")
+	if got := h2.Get("X-IDE-Version"); got != "5.13.4" {
+		t.Errorf("X-IDE-Version = %q want %q (default)", got, "5.13.4")
 	}
 	// 显式 ClientName="SaaS" 时 X-IDE-Version 不设（还原旧行为：只有 X-Product=SaaS）。
 	c3 := &Client{ClientName: "SaaS"}
@@ -105,7 +105,7 @@ func TestProductDefaultWorkBuddyFingerprint(t *testing.T) {
 		"X-Product":       "SaaS",
 		"X-IDE-Name":      "WorkBuddy",
 		"X-IDE-Type":      "WorkBuddy",
-		"X-IDE-Version":   "5.12.5",
+		"X-IDE-Version":   "5.13.4",
 		"X-Agent-Purpose": "conversation",
 	} {
 		if got := h.Get(hdr); got != want {
@@ -138,7 +138,7 @@ func TestProductWorkBuddy_WhenConfigured(t *testing.T) {
 	if got := h.Get("X-Product"); got != "SaaS" {
 		t.Errorf("X-Product = %q want %q", got, "SaaS")
 	}
-	// client_name 其他值时 X-IDE-Name/Type 跟随，X-Product 保持 SaaS（5.12.5 抓包口径）。
+	// client_name 其他值时 X-IDE-Name/Type 跟随，X-Product 保持 SaaS（5.13.4 抓包口径）。
 	c2 := &Client{ClientName: "MyEditor"}
 	h2 := chatHeadersReq(t, c2, a, "")
 	if got := h2.Get("X-IDE-Name"); got != "MyEditor" {

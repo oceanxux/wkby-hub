@@ -17,13 +17,13 @@ import (
 )
 
 const (
-	// defaultClientVersion 出站 WorkBuddy 客户端版本段（对齐本地 WorkBuddy AI 5.12.5 实测抓包）。
-	defaultClientVersion = "5.12.5"
-	// defaultCliVersion 出站 UA 中 `CLI/<ver>` 段版本（对齐本地 @genie/agent-cli 2.181.0）。
-	defaultCliVersion = "2.181.0"
+	// defaultClientVersion 出站 WorkBuddy 客户端版本段（对齐本地 WorkBuddy AI 5.13.4 实测）。
+	defaultClientVersion = "5.13.4"
+	// defaultCliVersion 出站 UA 中 `CLI/<ver>` 段版本（对齐本地 @genie/agent-cli 2.185.0）。
+	defaultCliVersion = "2.185.0"
 
-	// 官方 WorkBuddy AI 桌面端 5.12.5 国际版签到抓包（2026-12-16）的完整画像。
-	globalCheckinClientVersion   = "5.12.5"
+	// 官方 WorkBuddy AI 桌面端 5.13.4 国际版签到画像（Chrome/Electron 内核不变）。
+	globalCheckinClientVersion   = "5.13.4"
 	globalCheckinChromeVersion   = "138.0.7204.251"
 	globalCheckinElectronVersion = "37.10.3"
 
@@ -300,6 +300,8 @@ func (c *Client) ChatHeaders(req *http.Request, a *auth.Auth, clientIP string, m
 	req.Header["x-stainless-runtime-version"] = []string{"v22.21.1"}
 	req.Header.Set("X-Auth-Method", "bearer")
 	req.Header.Set("X-Agent-Type", "main")
+	req.Header.Set("X-Agent-Core", "agent-cli")
+	req.Header.Set("X-Feature-Module", "local-task")
 	if a != nil && a.UID != "" {
 		if raw, err := json.Marshal(struct {
 			Uin         string `json:"uin"`
@@ -357,7 +359,7 @@ func (c *Client) injectConversationHeaders(req *http.Request, meta ChatMeta) {
 	req.Header["traceparent"] = []string{fmt.Sprintf("00-%s-%s-01", b3Trace, spanID)}
 	req.Header["b3"] = []string{fmt.Sprintf("%s-%s-1-%s", b3Trace, spanID, parentSpanID)}
 	req.Header["baggage"] = []string{fmt.Sprintf(
-		"buddyId=,buddyName=,workbuddy.prompt_request_id=%s,workbuddy.client_send_time=%d,codebuddy.session_id=%s,codebuddy.conversation_request_id=%s,x-agent-intent=craft",
+		"buddyId=,buddyName=,workbuddy.prompt_request_id=%s,workbuddy.client_send_time=%d,codebuddy.session_id=%s,workbuddy.client_platform=pc,codebuddy.conversation_request_id=%s,x-agent-intent=craft",
 		b3Trace, time.Now().UnixMilli(), meta.ConversationID, convReqID,
 	)}
 }

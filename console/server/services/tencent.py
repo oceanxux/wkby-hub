@@ -1794,6 +1794,8 @@ async def probe_account(auth: dict, model: str = 'glm-5.2') -> tuple[bool, str]:
         'x-stainless-runtime-version': 'v22.21.1',
         'X-Auth-Method': 'bearer',
         'X-Agent-Type': 'main',
+        'X-Agent-Core': 'agent-cli',
+        'X-Feature-Module': 'local-task',
         'X-Conversation-ID': _conv_id,
         'X-Conversation-Request-ID': _req_id,
         'X-Conversation-Message-ID': _msg_id,
@@ -1809,7 +1811,7 @@ async def probe_account(auth: dict, model: str = 'glm-5.2') -> tuple[bool, str]:
         'baggage': (
             f'buddyId=,buddyName=,workbuddy.prompt_request_id={_trace_id},'
             f'workbuddy.client_send_time={_send_ms},codebuddy.session_id={_conv_id},'
-            f'codebuddy.conversation_request_id={_req_id},x-agent-intent=craft'
+            f'workbuddy.client_platform=pc,codebuddy.conversation_request_id={_req_id},x-agent-intent=craft'
         ),
     })
     if uid:
@@ -2465,6 +2467,8 @@ def build_chat_headers_for_account(
         'x-stainless-runtime-version': 'v22.21.1',
         'X-Auth-Method': 'bearer',
         'X-Agent-Type': 'main',
+        'X-Agent-Core': 'agent-cli',
+        'X-Feature-Module': 'local-task',
         'X-Conversation-ID': _conv_id,
         'X-Conversation-Request-ID': _req_id,
         'X-Conversation-Message-ID': _msg_id,
@@ -2480,7 +2484,7 @@ def build_chat_headers_for_account(
         'baggage': (
             f'buddyId=,buddyName=,workbuddy.prompt_request_id={_trace_id},'
             f'workbuddy.client_send_time={_send_ms},codebuddy.session_id={_conv_id},'
-            f'codebuddy.conversation_request_id={_req_id},x-agent-intent=craft'
+            f'workbuddy.client_platform=pc,codebuddy.conversation_request_id={_req_id},x-agent-intent=craft'
         ),
     })
     if uid:

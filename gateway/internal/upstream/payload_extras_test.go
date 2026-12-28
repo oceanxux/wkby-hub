@@ -7,7 +7,7 @@ import (
 
 func TestInjectClientExtras(t *testing.T) {
 	src := []byte(`{"model":"deepseek-v4.1-flash","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}`)
-	out := InjectClientExtras(src, "2.181.0", "conv-1", "req-1")
+	out := InjectClientExtras(src, "2.185.0", "conv-1", "req-1")
 
 	var obj map[string]any
 	if err := json.Unmarshal(out, &obj); err != nil {
@@ -34,13 +34,13 @@ func TestInjectClientExtras(t *testing.T) {
 	if err := json.Unmarshal([]byte(hmStr), &hm); err != nil {
 		t.Fatalf("unmarshal harnessMetadata: %v", err)
 	}
-	if hm.HarnessVersion != "2.181.0" || hm.SchemaVersion != 1 || len(hm.ContextWindowID) != 36 {
+	if hm.HarnessVersion != "2.185.0" || hm.SchemaVersion != 1 || len(hm.ContextWindowID) != 36 {
 		t.Fatalf("unexpected harnessMetadata: %+v", hm)
 	}
 
 	// 已有字段不覆盖
 	srcCustom := []byte(`{"model":"m","cache_retention":"short","reasoning_summary":"concise","extra_vars":{"custom":1},"messages":[{"role":"tool","content":"ok"}]}`)
-	outCustom := InjectClientExtras(srcCustom, "2.181.0", "conv-1", "req-1")
+	outCustom := InjectClientExtras(srcCustom, "2.185.0", "conv-1", "req-1")
 	var objCustom map[string]any
 	if err := json.Unmarshal(outCustom, &objCustom); err != nil {
 		t.Fatalf("unmarshal custom: %v", err)

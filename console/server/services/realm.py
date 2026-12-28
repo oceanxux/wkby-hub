@@ -54,7 +54,7 @@ CN_ORIGIN = 'https://www.codebuddy.cn'
 # 2026-12-16 抓包：官方 WorkBuddy AI 5.12.5 国际版桌面端签到请求的完整运行时画像。
 # 版本号、Chrome、Electron 必须成套使用：通用出站默认值是 5.11.3，若只取它拼
 # 5.12.5 抓包里的浏览器内核，会得到「旧版本号 + 新内核」的自相矛盾指纹。
-GLOBAL_CHECKIN_CLIENT_VERSION = '5.12.5'
+GLOBAL_CHECKIN_CLIENT_VERSION = '5.13.4'
 GLOBAL_CHECKIN_CHROME_VERSION = '138.0.7204.251'
 GLOBAL_CHECKIN_ELECTRON_VERSION = '37.10.3'
 
@@ -146,7 +146,7 @@ def client_version() -> str:
             return v.strip()
     except Exception:  # noqa: BLE001
         pass
-    return '5.12.5'
+    return '5.13.4'
 
 
 def cli_version() -> str:
@@ -159,7 +159,7 @@ def cli_version() -> str:
             return v.strip()
     except Exception:  # noqa: BLE001
         pass
-    return '2.181.0'
+    return '2.185.0'
 
 
 def ua_style() -> str:

@@ -10,7 +10,7 @@ import (
 
 // globalUAString global realm 默认出站 UA：官方桌面端单段式，品牌为国际版
 // `WorkBuddy AI`（issue #497：保留平台段语义，去掉重复 WorkBuddy 段与 CLI 段）。
-const globalUAString = "WorkBuddy/5.12.5 WorkBuddy/5.12.5 CLI/2.181.0"
+const globalUAString = "WorkBuddy/5.13.4 WorkBuddy/5.13.4 CLI/2.185.0"
 
 // TestChatHeadersGlobalRealm global 账号的 chat 请求头对齐 intl 三件套：
 //  1. UA 含 `WorkBuddy AI/<v>` 平台段（非 CN 的 `WorkBuddy/<v>`）；
@@ -137,7 +137,7 @@ func TestDefaultWorkBuddyUAForGlobal(t *testing.T) {
 		t.Errorf("defaultWorkBuddyUAFor(global) = %q want %q", got, globalUAString)
 	}
 	c2 := &Client{ClientVersion: "6.0.0"}
-	if got := c2.defaultWorkBuddyUAFor(&auth.Auth{Domain: "www.workbuddy.ai"}); got != "WorkBuddy/6.0.0 WorkBuddy/6.0.0 CLI/2.181.0" {
+	if got := c2.defaultWorkBuddyUAFor(&auth.Auth{Domain: "www.workbuddy.ai"}); got != "WorkBuddy/6.0.0 WorkBuddy/6.0.0 CLI/2.185.0" {
 		t.Errorf("defaultWorkBuddyUAFor(global, v6) = %q", got)
 	}
 	c3 := &Client{UAStyle: "cli", ClientVersion: "6.0.0", CliVersion: "9.9.9"}
