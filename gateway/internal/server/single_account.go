@@ -55,8 +55,8 @@ func (d *dispatchTrace) notConnected(err error) bool {
 	return errors.Is(op.Err, syscall.ECONNREFUSED) || errors.Is(op.Err, syscall.ENETUNREACH) || errors.Is(op.Err, syscall.EHOSTUNREACH)
 }
 
-func (h *Handler) singleRetryAfter(w http.ResponseWriter, realm, model string) {
-	if wait := h.cfg.Pool.RetryAfter(realm, model); wait > 0 {
+func setRetryAfter(w http.ResponseWriter, wait time.Duration) {
+	if wait > 0 {
 		sec := int64((wait-1)/time.Second) + 1
 		w.Header().Set("Retry-After", strconv.FormatInt(sec, 10))
 	}

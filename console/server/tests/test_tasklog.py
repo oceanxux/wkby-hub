@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sys
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -52,6 +53,26 @@ class ParseTaskLines(unittest.TestCase):
             assert ev is not None
             self.assertEqual(ev['level'], 'info', line)
             self.assertEqual(ev['credits'], 0)
+
+    def test_travel_setup_and_status_skips_are_exact_and_never_credits(self) -> None:
+        cases = {
+            'skip (buddy setup required)': '请在官方服务确认协议并完成领养后再开启旅行',
+            'skip (travel unavailable)': '旅行未开放或目的地不可用',
+            'skip (travel status unconfirmed)': '无法确认旅行状态，已跳过',
+            'skip (travel request paused)': '上游限制了旅行请求，已暂停',
+            'skip (travel result unconfirmed)': '未能确认本次旅行操作结果，请在官方服务核实',
+        }
+        for message, summary in cases.items():
+            with self.subTest(message=message):
+                event = tasklog.parse_line(f'{DOCKER}travel 89374120: {message}')
+                assert event is not None
+                self.assertEqual(event['kind'], 'travel')
+                self.assertEqual(event['message'], message)
+                self.assertEqual((event['level'], event['credits']), ('info', 0))
+                self.assertEqual(tasklog.translate_message(event['message']), summary)
+                # 历史日志中的自由文本不能误命中新摘要。
+                other = f'old log: {message}'
+                self.assertEqual(tasklog.translate_message(other), other)
 
     def test_activity_streak_ok(self) -> None:
         ev = tasklog.parse_line(f'{DOCKER}2026/09/11 10:00:00 activity 89374120: streak days=3')
@@ -295,6 +316,16 @@ class ParseTaskLines(unittest.TestCase):
         assert ev is not None
         self.assertEqual(ev['ts'], 0)
         self.assertEqual(ev['credits'], 50)
+
+    def test_go_log_prefix_uses_local_clock_and_explicit_utc_wins(self) -> None:
+        body = '2026/09/11 17:43:44.123456 keepalive 89374120: refresh: http 429'
+        local = tasklog.parse_line(body)
+        self.assertEqual(local['ts'], int(datetime(2026, 9, 11, 17, 43, 44).timestamp()))
+        docker = tasklog.parse_line(DOCKER + body.replace('/11 ', '/12 '))
+        self.assertEqual(docker['ts'], 1789148624)
+        later = tasklog.parse_line(body.replace('/11 ', '/12 '))
+        self.assertNotEqual(local['dedup_key'], later['dedup_key'])
+        self.assertEqual(tasklog.parse_line(body.replace('/11 ', '/32 '))['ts'], 0)
 
     def test_dedup_key_is_stable_and_unique(self) -> None:
         line = f'{DOCKER}travel 89374120: claim ok record=1 reward=50'

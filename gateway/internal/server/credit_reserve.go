@@ -4,20 +4,24 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
 	"time"
 
 	"workbuddy2api/internal/auth"
+	"workbuddy2api/internal/upstream"
 )
 
 // One budget per incoming request. A local admission refusal is not an
 // upstream failure and does not use up a paid attempt. Bound preflight work
 // independently, even if the operator configured a very large account pool.
 type creditChecks struct {
-	denied  int
-	elapsed time.Duration
+	denied                      int
+	elapsed                     time.Duration
+	refusal                     *upstream.Error
+	authUID, authNick, authLine string
 }
 
 const (
@@ -26,7 +30,7 @@ const (
 )
 
 func (c *creditChecks) more(ctx context.Context) bool {
-	return ctx.Err() == nil && c.denied < reserveCheckLimit && c.elapsed < reserveCheckTime
+	return c.refusal == nil && ctx.Err() == nil && c.denied < reserveCheckLimit && c.elapsed < reserveCheckTime
 }
 
 func (c *creditChecks) reject() bool {
@@ -67,12 +71,15 @@ func singleChatModel(body []byte, expected string) string {
 	return expected
 }
 
-// The watcher replaces every Auth when any file changes. A change to another
-// file is harmless, a changed billing identity or policy is not.
+// The watcher may replace this file's Auth during a preflight. Only reuse
+// the result while the billing identity, credentials and reserve still match.
 func (h *Handler) sameCreditAccount(a *auth.Auth) bool {
 	cur := h.cfg.Pool.AuthByUID(a.UID)
+	if !a.RealmAllowed() || !cur.RealmAllowed() {
+		return false
+	}
 	return cur == a || (cur != nil && cur.CreditReserve == a.CreditReserve &&
-		cur.Realm() == a.Realm() && cur.EnterpriseID == a.EnterpriseID &&
+		cur.NativeRealm() == a.NativeRealm() && cur.EnterpriseID == a.EnterpriseID &&
 		cur.FilePath == a.FilePath && cur.AccessTokenValue() == a.AccessTokenValue())
 }
 
@@ -89,8 +96,22 @@ func (c *creditChecks) allow(ctx context.Context, h *Handler, a *auth.Auth, mode
 	start := time.Now()
 	probe, cancel := context.WithTimeout(ctx, reserveCheckTime-c.elapsed)
 	defer cancel()
+	origin := captureIdentity(a)
 	ok, err := h.cfg.Upstream.CheckCreditReserve(probe, a, a.CreditReserve, singleChatModel(body, model))
 	c.elapsed += time.Since(start)
+	// A rejected credential is not a local balance decision. Stop this
+	// request here, before any paid work or another account's preflight.
+	var ue *upstream.Error
+	if errors.As(err, &ue) && ue.StopsReplay() {
+		c.refusal = ue
+		if upstream.StopAuthDispatch(ue.Kind) {
+			h.noteAuthFailure(a, ue.Kind, false, origin)
+		} else if ue.Kind == upstream.ErrSoftRate || ue.Kind == upstream.ErrWafBlock || ue.Kind == upstream.ErrHardCredit {
+			h.applyErrorPolicy(a.UID, ue.Kind, "", "", ue, origin.scope)
+		}
+		c.authUID, c.authNick, c.authLine = a.UID, a.Nickname, a.ProxyName
+		return false
+	}
 	if err != nil || !ok || probe.Err() != nil || !h.sameCreditAccount(a) {
 		return c.reject()
 	}
@@ -115,6 +136,30 @@ func (c *creditChecks) submit(ctx context.Context, h *Handler, a *auth.Auth, sea
 		return false
 	}
 	send()
+	return true
+}
+
+func (c *creditChecks) refusalStatus(w http.ResponseWriter) int {
+	ue := c.refusal
+	setRetryAfter(w, ue.RetryAfter)
+	if ue.Kind == upstream.ErrSoftRate || ue.Kind == upstream.ErrUpstreamQueue || ue.Status == http.StatusTooManyRequests {
+		return http.StatusTooManyRequests
+	}
+	return http.StatusServiceUnavailable
+}
+
+func (c *creditChecks) reportPreflightFailure(w http.ResponseWriter, st *chatStat) bool {
+	if c.refusal == nil {
+		return false
+	}
+	st.uid, st.nick, st.line = c.authUID, c.authNick, c.authLine
+	if upstream.StopAuthDispatch(c.refusal.Kind) {
+		st.status = http.StatusServiceUnavailable
+		writeAuthFailure(w, c.refusal)
+	} else {
+		st.status = c.refusalStatus(w)
+		writeOpenAIError(w, st.status, "credit_check_rejected", "The upstream service rejected the credit check. Please wait before retrying.")
+	}
 	return true
 }
 

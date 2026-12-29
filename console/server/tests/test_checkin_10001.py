@@ -19,6 +19,8 @@ DOCKER = '2026-10-22T09:00:05.123456789Z '
 
 
 class _Resp:
+    status_code = 200
+
     def __init__(self, payload):
         self._payload = payload
 
@@ -34,6 +36,8 @@ class _Client:
         self.calls = 0
 
     async def post(self, *args, **kwargs):
+        if args[0].endswith('/checkin-activity-status'):
+            return _Resp({'code': 0, 'data': {'today_checked_in': False}})
         self.calls += 1
         return _Resp(self._payload)
 

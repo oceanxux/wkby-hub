@@ -1,7 +1,6 @@
 package pool
 
 import (
-	"strings"
 	"time"
 
 	"workbuddy2api/internal/auth"
@@ -11,9 +10,10 @@ import (
 // 每个版本只保存被固定的账号标识。冷却、并发、积分及登录状态仍以池中记录为准。
 // 承接新请求才会建立绑定，读取状态或列出候选不能抢占名额。
 type SingleAccountState struct {
-	UID   string     `json:"uid,omitempty"`
-	State string     `json:"state"`
-	Until *time.Time `json:"until,omitempty"`
+	UID    string     `json:"uid,omitempty"`
+	State  string     `json:"state"`
+	Reason string     `json:"reason,omitempty"`
+	Until  *time.Time `json:"until,omitempty"`
 }
 
 type SingleAccountStatus struct {
@@ -25,6 +25,12 @@ type SingleAccountStatus struct {
 func (p *Pool) SetSingleAccount(enabled bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if enabled && !p.singleAccount {
+		// 热开启时可能还有多个普通池账号在处理请求。完成前不建立新绑定。
+		for _, e := range p.byUID {
+			p.drainLocked(e)
+		}
+	}
 	p.singleAccount = enabled
 	if !enabled && len(p.primary) > 0 {
 		p.primary = nil
@@ -41,11 +47,11 @@ func (p *Pool) SingleAccountEnabled() bool {
 // 显式停用且旧租约已释放，才可让出名额。登录失效、限流、余额不足、
 // 保护暂停和并发满都要留在本账号，不能借冷却兜底或跨版本重发。
 func (p *Pool) primaryLocked(realm string) *entry {
-	if !p.singleAccount {
+	if !p.singleAccount || p.heldStateLocked(realm) != "" {
 		return nil
 	}
 	e := p.byUID[p.primary[realm]]
-	if e == nil || e.a.Realm() != realm || (e.manualDisabled && e.inFlight.Load() == 0) {
+	if e == nil || e.a.NativeRealm() != realm || (e.manualDisabled && e.inFlight.Load() == 0) {
 		return nil
 	}
 	return e
@@ -55,7 +61,10 @@ func (p *Pool) permitsLocked(e *entry) bool {
 	if !p.singleAccount {
 		return true
 	}
-	primary := p.primaryLocked(e.a.Realm())
+	if p.heldStateLocked(e.a.NativeRealm()) != "" {
+		return false
+	}
+	primary := p.primaryLocked(e.a.NativeRealm())
 	return primary == nil || primary == e
 }
 
@@ -63,7 +72,7 @@ func (p *Pool) pinLocked(e *entry) {
 	if !p.singleAccount {
 		return
 	}
-	realm := e.a.Realm()
+	realm := e.a.NativeRealm()
 	if p.primary[realm] == e.a.UID {
 		return
 	}
@@ -80,8 +89,11 @@ func (p *Pool) singleRealmLocked(realm string) string {
 	if !p.singleAccount || realm != "" {
 		return realm
 	}
+	if p.heldStateLocked("cn") != "" {
+		return "cn"
+	}
 	for _, e := range p.byUID {
-		if e.a.Realm() == "cn" {
+		if e.a.NativeRealm() == "cn" {
 			return "cn"
 		}
 	}
@@ -103,42 +115,25 @@ func (p *Pool) SingleStatus() SingleAccountStatus {
 		if !p.singleAccount {
 			return st
 		}
-		e := p.byUID[p.primary[realm]]
-		if e == nil || e.a.Realm() != realm {
-			st.State = "unavailable"
-			for _, candidate := range p.byUID {
-				if candidate.a.Realm() == realm && candidate.healthy(now) && !p.inFlightFull(candidate) {
-					st.State = "idle"
-					break
-				}
-			}
-			return st
-		}
-		st.UID = logfmt.UID8(e.a.UID)
-		switch {
-		case e.manualDisabled || e.refreshRiskActive(now):
-			st.State = "paused"
-		case e.disabled:
-			st.State = "unavailable"
-			if strings.Contains(e.reason, "12153") || strings.Contains(e.reason, "401 auth rejected") {
-				st.State = "reauth"
-			}
-		case !e.healthy(now):
-			until := e.until
-			if e.breakerUntil.After(until) {
-				until = e.breakerUntil
-			}
-			if e.degradeUntil.After(until) {
-				until = e.degradeUntil
-			}
-			st.State = "cooling"
-			if until.After(now) {
-				st.Until = &until
-			}
-		case p.inFlightFull(e):
-			st.State = "busy"
-		default:
+		if e := p.primaryLocked(realm); e != nil {
+			st.UID = logfmt.UID8(e.a.UID)
 			st.State = "ready"
+		} else if p.heldStateLocked(realm) != "" {
+			st.UID = logfmt.UID8(p.primary[realm])
+		}
+		reason, wait := p.unavailabilityLocked(realm, "", now)
+		st.Reason = reason
+		switch reason {
+		case "busy", "paused", "reauth":
+			st.State = reason
+		case "cooling", "credit_exhausted":
+			st.State = "cooling"
+		case "empty", "restricted", "unavailable":
+			st.State = "unavailable"
+		}
+		if wait > 0 {
+			until := now.Add(wait)
+			st.Until = &until
 		}
 		return st
 	}
@@ -149,11 +144,19 @@ func (p *Pool) SingleStatus() SingleAccountStatus {
 func (p *Pool) CanDispatch(a *auth.Auth, model string) bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	if !p.singleAccount {
-		return true
+	if a == nil {
+		return false
 	}
-	e := p.primaryLocked(a.Realm())
-	return e != nil && e.a == a && e.healthyForModel(time.Now(), model)
+	e := p.selectedLocked(a.UID, a)
+	if e == nil {
+		return false
+	}
+	now := time.Now()
+	if !p.singleAccount {
+		// 当前请求可能已经占用了最后一个租约，不再检查名额。
+		return e.dispatchAllowed(now, model)
+	}
+	return p.primaryLocked(a.NativeRealm()) == e && e.healthyForModel(now, model)
 }
 
 // ReplaceDisconnected 在上游尚未收到请求且本地配置的连接无法建立时，
@@ -172,13 +175,13 @@ func (p *Pool) ReplaceDisconnected(a *auth.Auth, model string, configured []stri
 		return false
 	}
 	now := time.Now()
-	src := p.primaryLocked(a.Realm())
+	src := p.primaryLocked(a.NativeRealm())
 	if src == nil || src.a != a || src.inFlight.Load() != 1 || !src.healthyForModel(now, model) || src.sessionDeadFails > 0 || src.softStreak > 0 {
 		return false
 	}
 	var next *entry
 	for _, e := range p.byUID {
-		if e.a.Realm() != a.Realm() || !known[e.a.ProxyName] || e.a.ProxyName == a.ProxyName ||
+		if e.a.NativeRealm() != a.NativeRealm() || !known[e.a.ProxyName] || e.a.ProxyName == a.ProxyName ||
 			e.sessionDeadFails > 0 || e.softStreak > 0 || !e.healthyForModel(now, model) || e.inFlight.Load() != 0 || !p.creditFloorOKLocked(e) {
 			continue
 		}
@@ -200,22 +203,6 @@ func (p *Pool) RetryAfter(realm, model string) time.Duration {
 	if !p.singleAccount {
 		return 0
 	}
-	e := p.primaryLocked(p.singleRealmLocked(realm))
-	if e == nil || e.disabled || e.manualDisabled {
-		return 0
-	}
-	until := e.until
-	if e.breakerUntil.After(until) {
-		until = e.breakerUntil
-	}
-	if e.degradeUntil.After(until) {
-		until = e.degradeUntil
-	}
-	if m, ok := e.modelCooldowns[model]; ok && m.Until.After(until) {
-		until = m.Until
-	}
-	if wait := time.Until(until); wait > 0 {
-		return wait
-	}
-	return 0
+	_, wait := p.unavailabilityLocked(p.singleRealmLocked(realm), model, time.Now())
+	return wait
 }

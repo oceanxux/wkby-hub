@@ -28,9 +28,9 @@ import anyio
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from .. import config, db, keysvc, upstreamsvc
+from .. import config, db, keysvc, logsafe, upstreamsvc
 from ..config import _env_int
-from ..services import grouppool, upstreamtimeout
+from ..services import grouppool, upstreamerrors, upstreamtimeout
 from . import gateway
 
 logger = logging.getLogger('workbuddy.media')
@@ -66,7 +66,7 @@ _HOP_BY_HOP = frozenset({
 _PASSTHROUGH_HEADERS = frozenset({
     'content-type', 'content-length', 'content-disposition', 'accept-ranges',
     'content-range', 'etag', 'last-modified', 'cache-control', 'expires',
-    'retry-after', 'x-request-id', 'x-trace-id',
+    'x-request-id', 'x-trace-id',
 })
 _VIDEO_MIME_TYPES = frozenset({
     'video/mp4', 'video/webm', 'video/quicktime', 'video/x-m4v',
@@ -309,9 +309,7 @@ def _receipt_task_id(payload: object, expected: str = '') -> str:
 
 async def _read_video_receipt(resp: object, task_id: str) -> tuple[object | None, bytes]:
     """在透传或记账前核对任务号。失败回执也可能含有其他任务的数据。"""
-    payload, raw = await _read_response_payload(resp, VIDEO_TASK_RESPONSE_MAX_BYTES)
-    _receipt_task_id(payload, task_id)
-    return payload, raw
+    return await _read_response_payload(resp, VIDEO_TASK_RESPONSE_MAX_BYTES, expected_task_id=task_id)
 
 
 def _task_info(payload: object, fallback_id: str = '') -> tuple[str, str, dict, str, str | None]:
@@ -414,7 +412,8 @@ def _response_json(resp: object) -> object:
         return None
 
 
-async def _read_response_payload(resp: object, limit: int) -> tuple[object | None, bytes]:
+async def _read_response_payload(resp: object, limit: int, *,
+                                 expected_task_id: str = '') -> tuple[object | None, bytes]:
     """流式读入且有实际字节上限；JSON 只解析一次，返回原始字节供非 JSON 回退。"""
     buf = bytearray()
     async for chunk in resp.aiter_bytes():
@@ -428,17 +427,31 @@ async def _read_response_payload(resp: object, limit: int) -> tuple[object | Non
     try:
         payload = json.loads(raw)
     except Exception:  # noqa: BLE001
-        return None, raw
+        payload = None
     # 准入被拒时没有真实任务和消费。记账、绑定任务和读取诊断之前丢弃额外字段。
     if gateway._is_credit_reserve(resp.status_code, payload):
         return gateway._reserve_error_body(), b''
+    if expected_task_id:
+        _receipt_task_id(payload, expected_task_id)
+    if resp.status_code >= 400:
+        payload = _public_error(resp.status_code, payload, raw)
     return payload, raw
 
 
-def _media_account_fields(resp: object, payload: object) -> dict:
+def _public_error(status: int, payload: object, raw: bytes) -> object:
+    """媒体任务原有 404/405 和扩展字段保持不变。安全信封不能附带任务号或计费。"""
+    if error := upstreamerrors.pool_error(status, payload):
+        return {'error': error}
+    text = raw.decode('utf-8', errors='replace')
+    if logsafe.has_credentials(text):
+        return gateway._redacted_failure(text)
+    return payload
+
+
+def _media_account_fields(resp: object, payload: object, *, backfill: bool = True) -> dict:
     if gateway._is_credit_reserve(resp.status_code, payload):
         return {'account': None, 'account_expected': False}
-    return {'account': gateway._response_account(resp)}
+    return gateway._account_fields(resp, backfill=backfill)
 
 
 def _passthrough_headers(resp: object) -> dict[str, str]:
@@ -456,6 +469,8 @@ def _passthrough_headers(resp: object) -> dict[str, str]:
         if lowered == grouppool.GROUP_ACCOUNT_HEADER:
             continue
         out[lowered] = str(value)
+    if seconds := upstreamerrors.retry_seconds(headers):
+        out['retry-after'] = str(seconds)
     return out
 
 
@@ -475,31 +490,42 @@ def _error_response(resp: object, payload: object, raw: bytes) -> Response:
     status = int(resp.status_code)
     if gateway._is_credit_reserve(status, payload):
         return JSONResponse(gateway._reserve_error_body(), status_code=status)
+    headers = _json_headers(resp)
+    seconds = None
+    if status in (429, 503):
+        seconds = upstreamerrors.retry_seconds(getattr(resp, 'headers', None), raw.decode('utf-8', errors='replace'))
+    if error := upstreamerrors.pool_error(status, payload):
+        payload = {'error': error}
+        headers = {}
+    if seconds:
+        headers['retry-after'] = str(seconds)
     if payload is not None:
         try:
-            return _json_passthrough(resp, payload)
+            return JSONResponse(payload, status_code=status, headers=headers)
         except (TypeError, ValueError):
             pass
     message = _error_text(payload, raw) or f'上游返回 {status}'
-    return gateway._oai_error(message, status, 'api_error', 'upstream_error',
-                              retry_after=gateway._retry_after_seconds(message))
+    return gateway._oai_error(message, status, 'api_error', 'upstream_error', retry_after=seconds)
 
 
 def _raw_response(resp: object) -> Response:
     """非流式兼容入口；任务/错误响应强制 JSON。"""
     payload = _response_json(resp)
-    return _error_response(resp, payload, _response_bytes(resp))
+    raw = _response_bytes(resp)
+    if int(resp.status_code) >= 400 and not gateway._is_credit_reserve(resp.status_code, payload):
+        payload = _public_error(resp.status_code, payload, raw)
+    return _error_response(resp, payload, raw)
 
 
 def _error_text(payload: object, raw: bytes) -> str | None:
     if isinstance(payload, dict):
         err = payload.get('error')
         if isinstance(err, dict):
-            return db._clean(err.get('message') or payload, 500)
+            return logsafe.redact_log_text(err.get('message') or payload)
         if err:
-            return db._clean(err, 500)
+            return logsafe.redact_log_text(err)
     text = raw.decode('utf-8', errors='replace').strip()
-    return db._clean(text, 500) if text else None
+    return logsafe.redact_log_text(text) if text else None
 
 
 def _video_read_timeout(body: dict) -> float:
@@ -660,6 +686,7 @@ async def _proxy_image_authorized(request: Request, path: str, key: dict, ip: st
     upstream, upstream_err = _generation_upstream(request, key, ip, requested_model, mapped, 'image')
     if upstream_err:
         return upstream_err
+    backfill = gateway._uses_default_account_log(upstream)
     url = f'{upstream["base_url"]}{path}'
     headers = gateway._upstream_headers(upstream)
     if multipart:
@@ -679,7 +706,7 @@ async def _proxy_image_authorized(request: Request, path: str, key: dict, ip: st
             key, ip, requested_model or '', mapped or '', int(resp.status_code), pt, ct,
             latency, request.headers.get('user-agent'), error, False, usage=usage,
             protocol='image', count_usage=int(resp.status_code) < 400,
-            **_media_account_fields(resp, payload),
+            **_media_account_fields(resp, payload, backfill=backfill),
         )
         if int(resp.status_code) >= 400:
             return _error_response(resp, payload, response_raw)
@@ -696,14 +723,14 @@ async def _proxy_image_authorized(request: Request, path: str, key: dict, ip: st
         latency = int((time.time() - started) * 1000)
         gateway._record(key, ip, requested_model or '', mapped or '', 502, 0, 0,
                         latency, request.headers.get('user-agent'), str(exc), False,
-                        account_expected=gateway._account_expected_after_error(exc), protocol='image')
+                        account_expected=backfill and gateway._account_expected_after_error(exc), protocol='image')
         return gateway._oai_error(str(exc), 502, 'api_error', 'upstream_response_too_large')
     except Exception as exc:  # noqa: BLE001
         diagnostic = gateway._upstream_diagnostic(exc, upstream)
         latency = int((time.time() - started) * 1000)
         gateway._record(key, ip, requested_model or '', mapped or '', 502, 0, 0,
                         latency, request.headers.get('user-agent'), diagnostic, False,
-                        account_expected=gateway._account_expected_after_error(exc), protocol='image')
+                        account_expected=backfill and gateway._account_expected_after_error(exc), protocol='image')
         return gateway._unavailable_response()
 
 
@@ -751,6 +778,7 @@ async def _proxy_video_submit_authorized(request: Request, path: str, key: dict,
     upstream, upstream_err = _generation_upstream(request, key, ip, requested_model, mapped, 'video')
     if upstream_err:
         return upstream_err
+    backfill = gateway._uses_default_account_log(upstream)
     reservation_id = uuid.uuid4().hex
     read_timeout = _video_read_timeout(body)
     submitted_at = int(time.time())
@@ -797,14 +825,14 @@ async def _proxy_video_submit_authorized(request: Request, path: str, key: dict,
             gateway._record(
                 key, ip, requested_model or '', mapped or '', int(resp.status_code), 0, 0,
                 latency, request.headers.get('user-agent'), error or task_error, False,
-                protocol='video', settled=True, **_media_account_fields(resp, payload),
+                protocol='video', settled=True, **_media_account_fields(resp, payload, backfill=backfill),
             )
         else:
             attached = db.attach_video_task(
                 reservation_id=reservation_id, key_id=key['id'], task_id=task_id,
                 task_status=task_status, ts=int(time.time()), status=int(resp.status_code),
                 latency=latency, error=error or task_error,
-                account=gateway._response_account(resp))
+                **_media_account_fields(resp, payload, backfill=backfill))
             if attached == 'attached':
                 if int(resp.status_code) >= 400:
                     task_status = 'failed'
@@ -825,7 +853,7 @@ async def _proxy_video_submit_authorized(request: Request, path: str, key: dict,
         latency = int((time.time() - started) * 1000)
         gateway._record(key, ip, requested_model or '', mapped or '', 502, 0, 0,
                         latency, request.headers.get('user-agent'), str(exc), False,
-                        account_expected=gateway._account_expected_after_error(exc), protocol='video')
+                        account_expected=backfill and gateway._account_expected_after_error(exc), protocol='video')
         return gateway._oai_error(str(exc), 502, 'api_error', 'upstream_response_too_large')
     except Exception as exc:  # noqa: BLE001
         diagnostic = gateway._upstream_diagnostic(exc, upstream)
@@ -833,7 +861,7 @@ async def _proxy_video_submit_authorized(request: Request, path: str, key: dict,
         latency = int((time.time() - started) * 1000)
         gateway._record(key, ip, requested_model or '', mapped or '', 502, 0, 0,
                         latency, request.headers.get('user-agent'), diagnostic, False,
-                        account_expected=gateway._account_expected_after_error(exc), protocol='video')
+                        account_expected=backfill and gateway._account_expected_after_error(exc), protocol='video')
         return gateway._unavailable_response()
 
 

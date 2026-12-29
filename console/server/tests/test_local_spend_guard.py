@@ -15,11 +15,23 @@ from server.services import accountrisk, grouppool, realm, spendbalance, spendgu
 
 
 def _packages(*items: dict) -> dict:
-    return {'Response': {'Data': {'Accounts': list(items), 'TotalCount': len(items)}}}
+    return {'Packages': list(items), 'TotalCount': len(items)}
+
+
+def _package(code='test', remain=150, **fields) -> dict:
+    return {'PackageCode': code, 'CapacityUnit': 'credits', 'CycleTotalCapacity': remain,
+            'CycleUsedCapacity': 0, 'CycleRemainCapacity': remain, **fields}
 
 
 def _ok(data: dict) -> httpx.Response:
     return httpx.Response(200, json={'code': 0, 'data': data})
+
+
+def _summary_with_groups() -> dict:
+    row = _package('sample', '2974.26', CycleTotalCapacity='3000', CycleUsedCapacity='25.74',
+                   CycleFrozenCapacity='0', TotalCount=7, UserId='a')
+    return {**_packages(row), 'TotalCredits': '2974.26',
+            'CreditGroups': [{'GroupName': 'personal', 'Credits': 2974.26, 'UserId': 'a'}]}
 
 
 class LocalSpendGuardTests(unittest.IsolatedAsyncioTestCase):
@@ -57,8 +69,8 @@ class LocalSpendGuardTests(unittest.IsolatedAsyncioTestCase):
     async def _handle(self, request):
         self.calls.append(request)
         path = request.url.path
-        if path.endswith('/get-user-resource'):
-            return _ok(_packages({'CapacityRemain': self.balance[request.headers['X-User-Id']]}))
+        if path == '/billing/meter/get-user-resource-summary':
+            return _ok(_packages(_package(remain=self.balance[request.headers['X-User-Id']])))
         if path.endswith('/get-enterprise-user-usage'):
             return _ok({'limitNum': 120, 'credit': 20})
         if path == '/v3/config':
@@ -113,12 +125,55 @@ class LocalSpendGuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls, [])
 
     async def test_exact_threshold_uses_unrounded_live_balance_for_each_attempt(self):
-        self.balance['a'] = 100.000001
+        self.balance['a'] = 100.00000001
         self.assertEqual((await tencent.fetch_credits(self.auth))[1], 100)
         self.assertEqual((await self._chat()).status_code, 200)
         self.balance['a'] = 100
         self._blocked(await self._chat())
-        self.assertEqual(sum(r.url.path.endswith('/get-user-resource') for r in self.calls), 3)
+        self.assertEqual(sum(r.url.path == '/billing/meter/get-user-resource-summary' for r in self.calls), 3)
+
+    async def test_grouped_summary_admits_paid_chat_and_rechecks_frozen_balance(self):
+        auth = self._write(reserve=50)
+        page = _summary_with_groups()
+        original = self._handle
+
+        async def handle(request):
+            if request.url.path == '/billing/meter/get-user-resource-summary':
+                self.calls.append(request)
+                return _ok(page)
+            return await original(request)
+
+        model = 'deepseek-v4.1-flash'
+        self.models = [{'id': model, 'credits': 'x1'}]
+        with mock.patch.object(self, '_handle', side_effect=handle):
+            self.assertEqual((await tencent.fetch_credits(auth))[:2], (True, 2974.26))
+            for _ in range(7):
+                self.assertEqual((await self._chat(model)).status_code, 200)
+            page['Packages'][0]['CycleFrozenCapacity'] = '2924.26'
+            self._blocked(await self._chat(model))
+            page['Packages'][0]['CycleFrozenCapacity'] = '0'
+            page['CreditGroups'][0]['UserId'] = 'other'
+            self._blocked(await self._chat(model))
+        self.assertEqual(sum(r.url.path.endswith('/get-user-resource-summary') for r in self.calls), 10)
+        self.assertEqual(sum(r.url.path.endswith('/chat/completions') for r in self.calls), 7)
+        self.assertEqual(sum(r.url.path == '/v3/config' for r in self.calls), 1)
+        self.assertEqual(self._runtime().err_total, 0)
+
+    async def test_summary_is_live_and_a_failed_or_partial_bill_never_falls_back(self):
+        self.models = [{'id': 'chat', 'credits': 'x0'}]
+        for response in (httpx.Response(404), _ok({'Accounts': [{'CapacityRemain': 500}]}),
+                         _ok(_packages(_package(UserId='other'))), _ok(_packages(_package(), _package())),
+                         _ok({**_packages(_package()), 'HasMore': True})):
+            with self.subTest(response=response), mock.patch.object(self, '_handle', return_value=response) as send:
+                self._blocked(await self._chat())
+                send.assert_awaited_once()
+                request = send.await_args.args[0]
+                self.assertEqual(request.method, 'POST')
+                self.assertEqual(str(request.url), 'https://www.codebuddy.cn/billing/meter/get-user-resource-summary')
+                self.assertEqual(request.content, b'{}')
+                self.assertEqual(request.headers['X-User-Id'], 'a')
+                self.assertEqual(request.headers['Authorization'], 'Bearer test-a')
+                self.assertEqual(request.headers['Cache-Control'], 'no-cache, no-store')
 
     async def test_skip_only_protected_candidate_and_preserve_group(self):
         self._write(uid='b')
@@ -145,7 +200,7 @@ class LocalSpendGuardTests(unittest.IsolatedAsyncioTestCase):
         self.calls.clear()
         self._blocked(await self._search())
         self.assertEqual(len(self.calls), 1)
-        self.assertTrue(self.calls[0].url.path.endswith('/get-user-resource'))
+        self.assertTrue(self.calls[0].url.path == '/billing/meter/get-user-resource-summary')
 
     async def test_unverified_balance_never_uses_free_exception(self):
         self.models = [{'id': 'chat', 'credits': 'x0'}]
@@ -173,13 +228,21 @@ class LocalSpendGuardTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unverified_endpoint_or_realm_denied_before_network(self):
         self._write(domain='https://untrusted.invalid')
-        self._blocked(await self._chat())
+        # 账号文件不能指定 HTTP 请求地址，选号阶段即拒绝，消费检查不会接触凭证。
+        denied = await self._chat()
+        self.assertEqual(denied.status_code, 503)
+        self.assertEqual(denied.json()['error']['code'], 'no_healthy_account')
+        self.assertEqual(self.calls, [])
         self._write()
         with mock.patch.object(tencent, 'billing_base', return_value='https://untrusted.invalid'):
             self._blocked(await self._search())
         self._write(realm='global')
         with mock.patch.object(realm, 'global_enabled', return_value=False):
-            self._blocked(await self._chat())
+            # 在消费准入前就排除异版凭证，关闭国际版后不能向国内版出站。
+            denied = await self._chat()
+            self.assertEqual(denied.status_code, 503)
+            self.assertEqual(denied.json()['error']['code'], 'no_healthy_account')
+            self.assertEqual(grouppool._load_group_accounts(self.directory), [])
         self.assertEqual(self.calls, [])
 
     async def test_open_stream_prevents_second_debit_until_released(self):
@@ -254,8 +317,50 @@ class LocalSpendGuardTests(unittest.IsolatedAsyncioTestCase):
 
         with mock.patch.object(self, '_handle', side_effect=alternate):
             self._blocked(await self._chat())
-        self.assertEqual(sum(r.url.path.endswith('/get-user-resource') for r in self.calls), 2)
+        self.assertEqual(sum(r.url.path == '/billing/meter/get-user-resource-summary' for r in self.calls), 2)
         self.assertFalse(any('/console/chat' in r.url.path for r in self.calls))
+
+    async def test_explicit_preflight_refusal_never_spends_or_tries_another_account(self):
+        self._write('b')
+        for source in ('balance', 'catalog'):
+            for status, code, expected in ((401, 12153, 'session_dead'), (429, 6004, 'rate_limit_exceeded'),
+                                           (200, '401', 'auth_rejected'), (403, 11158, '11158'),
+                                           (502, 502, 'no_healthy_account')):
+                for call in (self._chat, self._search):
+                    if source == 'catalog' and call == self._search:
+                        continue
+                    with self.subTest(source=source, status=status, code=code, operation=call.__name__):
+                        grouppool.reset_state()
+                        self.calls.clear()
+
+                        async def reject(request):
+                            self.calls.append(request)
+                            if source == 'catalog' and request.url.path != '/v3/config':
+                                return _ok(_packages(_package(remain=90)))
+                            return httpx.Response(status, headers={'Retry-After': '180'},
+                                                  json={'code': code, 'msg': 'private-marker'})
+
+                        with mock.patch.object(self, '_handle', side_effect=reject):
+                            response = await call()
+                        self.assertEqual(response.json()['error']['code'], expected, response.text)
+                        self.assertIn(int(response.headers['retry-after']), (179, 180))
+                        self.assertNotIn('private-marker', response.text)
+                        self.assertEqual(len(self.calls), 1 if source == 'balance' else 2)
+                        self.assertEqual(self.calls[0].headers['X-User-Id'], 'a')
+                        if source == 'catalog':
+                            self.assertEqual(self.calls[-1].url.path, '/v3/config')
+
+    async def test_probe_reports_preflight_throttle_without_spending(self):
+        async def reject(request):
+            self.calls.append(request)
+            return httpx.Response(429, headers={'Retry-After': '70'}, json={'msg': 'private-marker'})
+
+        with mock.patch.object(self, '_handle', side_effect=reject):
+            report = await tencent.probe_model(self.auth, 'chat')
+        self.assertEqual((report['status'], report['code']), ('rate', '429'))
+        self.assertIn('70', report['message'])
+        self.assertNotIn('private-marker', report['message'])
+        self.assertEqual(len(self.calls), 1)
 
     async def test_timeout_is_not_a_health_failure_and_does_not_leak_a_slot(self):
         async def blocked_query(auth):
@@ -290,6 +395,8 @@ class LocalSpendGuardTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.calls, [])
         self.assertEqual((await self._chat()).status_code, 200)
         self._write(reserve=0)
+        # 恢复原副本后测试同归属、无保留值的兼容路径。不能留下同名停用标记。
+        duplicate['_spend_path'].rename(path)
         self._write(filename='workbuddy-copy.json', reserve=0)
         self.assertEqual((await self._chat()).status_code, 200)
 
@@ -341,36 +448,147 @@ class LocalSpendGuardTests(unittest.IsolatedAsyncioTestCase):
 
 
 class VerifiedBalanceTests(unittest.TestCase):
-    def test_cycle_and_package_limits_use_lower_balance_and_exclude_points(self):
-        page = _packages({'CapacityUnit': 'point', 'CapacityRemain': 900},
-                         {'CycleCapacitySize': 100, 'CycleCapacityUsed': 40, 'CycleCapacityRemain': 99},
-                         {'CapacitySize': 100, 'CapacityRemain': 99, 'CapacityUsed': 80.25})
-        self.assertEqual(spendbalance.read_balance(_ok(page)), 79.75)
+    def test_grouped_summary_cross_checks_totals_without_adding_them(self):
+        page = _summary_with_groups()
+        row = page['Packages'][0]
+        for extra in ({'TotalCredits': '3000'}, {'TotalCredits': 2974.26}, {'CreditGroups': []},
+                      {'CreditGroups': [{'GroupType': 1}]},
+                      {'CreditGroups': [{'PackageCode': 'sample', 'AvailableCredits': '2974.26'}]},
+                      {'CreditGroups': [{'Packages': [row], 'UsedCredits': '25.74', 'TotalCredits': 3000}]}):
+            with self.subTest(extra=extra):
+                self.assertEqual(spendbalance.read_balance(_ok(page | extra), uid='a'), 2974.26)
+        lower = json.dumps(page).lower()
+        self.assertEqual(spendbalance.read_balance(_ok(json.loads(lower)), uid='a'), 2974.26)
 
-    def test_mixed_case_billing_fields_and_whitespace_unit_are_not_overcounted(self):
-        points = {'CapacityUnit': '  ', 'OriginUnit': 'point', 'CapacityRemain': 15000}
-        cycle = {'CapacityRemain': 11, 'cycleCapacitySize': 50,
-                 'cycleCapacityRemain': 2, 'cycleCapacityUsed': 48}
-        self.assertEqual(spendbalance.read_balance(_ok(_packages(points, cycle))), 2)
-        with self.assertRaises(ValueError):
-            spendbalance.read_balance(_ok(_packages(points)))
-
-    def test_partial_expired_or_ambiguous_bills_are_unknown(self):
-        invalid = (
-            _packages(), _packages({'CapacityRemain': 20, 'CycleCapacityUsed': 1}),
-            _packages({'CapacityRemain': 20, 'CycleEndTime': '2020-01-01T00:00:00'}),
-            _packages({'CapacityRemain': 20, 'CycleEndTime': 'not-a-time'}),
-            _packages({'CapacityRemain': 20, 'CapacityUnit': 'credits', 'OriginUnit': 'point'}),
-            _packages({'CapacityRemain': 20, 'CapacityUnit': None}),
-            _packages({'CapacityRemain': 20, 'CapacitySize': 14}),
-            _packages({'CapacityRemain': 20}, {'CapacityRemain': '5'}),
-            _packages({'CapacityRemain': 1.0000001}), _packages({'CapacityRemain': 10**20}),
-            {'Response': {'Data': {'Accounts': [{'CapacityRemain': 20}], 'TotalCount': 2}}},
-            {'Response': {'Data': {'Accounts': [{'CapacityRemain': 20}]}, 'Error': {}}},
+    def test_frozen_credits_excluded_once_for_both_capacity_breakdowns(self):
+        page = _packages(
+            _package('inclusive', '41.00000001', CycleFrozenCapacity='1.00000001', PackageId='id-1'),
+            _package('exclusive', 10, CycleTotalCapacity=17, CycleUsedCapacity=2, CycleFrozenCapacity=5),
+            _package('points', 500, CapacityUnit='point', TotalCount=0),
         )
-        for data in invalid:
+        page['CreditGroups'] = [
+            {'PackageId': 'id-1', 'RemainingCredits': 40, 'FrozenCredits': '1.00000001'},
+            {'PackageCode': 'exclusive', 'RemainingCredits': '10', 'FrozenCredits': 5},
+        ]
+        for value in (50, '51.00000001', '58.00000001'):
+            self.assertEqual(spendbalance.read_balance(_ok(page | {'TotalCredits': value}), uid='a'), 50)
+        # 跨组总额正确，但套餐归属相反，不能放行。
+        first, second = page['CreditGroups']
+        first['RemainingCredits'], second['RemainingCredits'] = second['RemainingCredits'], first['RemainingCredits']
+        with self.assertRaises(ValueError):
+            spendbalance.read_balance(_ok(page), uid='a')
+
+    def test_summary_metadata_cannot_override_invalid_packages_or_partial_page(self):
+        page = _summary_with_groups()
+        row = page['Packages'][0]
+        incomplete = {k: v for k, v in page.items() if k != 'TotalCount'}
+        with self.assertRaises(ValueError):
+            spendbalance.read_balance(_ok(incomplete | {'PageSize': 1, 'PageNumber': 1}), uid='a')
+        for invalid in (
+            {'Packages': []}, {'Packages': [{**row, 'CycleRemainCapacity': None}]},
+            {'Packages': [{**row, 'CycleEndTime': 1609459200000}]},
+            {'Packages': [{**row, 'CapacityUnit': 'points'}]},
+            {'Packages': [{**row, 'UserId': 'other'}]}, {'Packages': [{**row, 'TotalCredits': 3000}]},
+            {'Packages': [{**row, 'CreditGroups': []}]}, {'CycleFrozenCapacity': 0},
+            {'TotalCount': 7}, {'HasMore': True}, {'NextToken': 'more'}, {'TotalCredits': 2974.25},
+            {'totalCredits': 2974.26}, {'creditgroups': []}, {'CurrentCredits': 2974.26},
+            *[{'TotalCredits': value} for value in (None, True, {}, [], -1, '1e6', '2974.260000001')],
+            *[{'Packages': [{**row, 'TotalCount': value}]} for value in ('1', False, 1.5, -1, 2**63, None)],
+            *[{'Packages': [{**row, 'CycleFrozenCapacity': value}]} for value in (
+                -1, -0.0, '2974.26000001', True, '0.000000001', '5e0', None)],
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                spendbalance.read_balance(_ok(page | invalid), uid='a')
+
+    def test_credit_groups_reject_malformed_conflicting_or_unowned_entries(self):
+        page = _summary_with_groups()
+        row = page['Packages'][0]
+        for groups in (
+            {}, None, 'credits', [None], [{}], [{'GroupId': 1}] * 101, [{'UserId': 'a'}],
+            [{'Name': 'x', 'UserId': 'b'}], [{'Name': 'x', 'TenantId': 'tenant'}],
+            [{'Name': 'x', 'Status': False}], [{'Name': 'x', 'Ok': False}], [{'Name': 'x', 'HasMore': True}],
+            [{'Name': 'x', 'CapacityUnit': 'point'}], [{'Name': 'x', 'Balance': 5000}],
+            [{'Credits': 3000, 'TotalCredits': 3000}], [{'Credits': 3000, 'credits': 3000}],
+            [{'AvailableCredits': 3000}], [{'UsedCredits': 0}], [{'FrozenCredits': 1}],
+            [{'Credits': 2974.26}, {'Name': 'other'}], [{'PackageCode': 'missing'}],
+            [{'PackageCode': 'sample'}, {'Packages': [row]}], [{'Packages': [row, row]}],
+            [{'Packages': [{**row, 'CycleRemainCapacity': 0}]}], [{'Packages': [{**row, 'UserId': 'other'}]}],
+            [{'Packages': [{**row, 'TotalCount': 7.0}]}], [{'Packages': [{**row, 'Error': {}}]}],
+            [{'Packages': []}], [{'Packages': [None]}], [{'Packages': [row], 'PackageCode': 'sample'}],
+            *[[{'Credits': value}] for value in (None, {}, -1, False, '1e3', '2974.260000001')],
+        ):
+            with self.subTest(groups=groups), self.assertRaises(ValueError):
+                spendbalance.read_balance(_ok(page | {'CreditGroups': groups}), uid='a')
+
+    def test_summary_counts_exact_credits_only(self):
+        summary = _package('summary', '2328.29000263', CycleTotalCapacity='4485',
+                           CycleUsedCapacity='2156.70999737')
+        points = _package('points', 15000, CapacityUnit='point')
+        page = _packages(points, summary, _package('extra', '0.00000001'))
+        page.update(UserId='a', PageNumber=1, PageSize=100, HasMore=False, TotalPages=1)
+        self.assertEqual(spendbalance.read_balance(_ok(page), uid='a'), 2328.29000264)
+        response = httpx.Response(200, json={'code': 0, 'success': True, 'trace_id': 'trace',
+                                             'data': {**page, 'ok': True}})
+        self.assertEqual(spendbalance.read_balance(response, uid='a'), 2328.29000264)
+        self.assertEqual(spendbalance.read_balance(_ok(_packages(_package(remain=0))), uid='a'), 0)
+        with self.assertRaises(ValueError):
+            spendbalance.read_balance(_ok(_packages(points)), uid='a')
+
+    def test_mixed_case_billing_fields_are_verified(self):
+        row = {k.lower(): v for k, v in _package(UserId='a', Status=0, DeductionEndTime=4099766400000).items()}
+        self.assertEqual(spendbalance.read_balance(_ok({'packages': [row]}), uid='a'), 150)
+        row['cycleRemainCapacity'] = 0
+        with self.assertRaises(ValueError):
+            spendbalance.read_balance(_ok(_packages(row)), uid='a')
+
+    def test_package_must_be_complete_and_consistent(self):
+        valid = _package()
+        invalid = [
+            *[{k: v for k, v in valid.items() if k != missing} for missing in valid],
+            *[{**valid, k: None} for k in valid],
+            *[_package(remain=n) for n in (-1, -0.0, True, '1.000000001', '1e5', '', ' 500', 'NaN',
+                                           'Infinity', '92233720368.54775808', 10**20, {}, [])],
+            _package('', 100), _package(' ', 100), _package(CapacityUnit='unknown'),
+            _package(CapacityUnit=' '), _package(OriginUnit='point'), _package(OriginUnit=None),
+            _package(CycleEndTime='2020-01-01T00:00:00'), _package(CycleEndTime=''),
+            _package(DeductionEndTime=1609459200000), _package(ExpiredTime='not-a-time'),
+            _package(CycleTotalCapacity=100), _package(CycleUsedCapacity=1),
+            _package(CycleCapacityRemainPrecise=0), _package(SlicePeriodUsageDetails=[]),
+            _package(Status=False), _package(Status=None), _package(Status=1),
+            _package(Uid=None), _package(UserId='other'), _package(EnterpriseId='company'),
+        ]
+        for row in invalid:
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                spendbalance.read_balance(_ok(_packages(row)), uid='a')
+
+    def test_ambiguous_or_partial_summary_is_unknown(self):
+        valid = _package()
+        page = _packages(valid)
+        for uid in (None, '', ' a ', False):
+            with self.subTest(uid=uid), self.assertRaises(ValueError):
+                spendbalance.read_balance(_ok(page), uid=uid)
+        with self.assertRaises(ValueError):
+            spendbalance.read_balance(httpx.Response(200, json={'code': 0, 'data': page, 'Uid': 'b'}), uid='a')
+        for malformed in ('-0', '1e2', 'Infinity', 'NaN'):
+            body = json.dumps({'code': 0, 'data': page}).replace('150', malformed)
+            with self.subTest(malformed=malformed), self.assertRaises(ValueError):
+                spendbalance.read_balance(httpx.Response(200, text=body), uid='a')
+        for data in (
+            _packages(), _packages(valid, {}), _packages(valid, None), _packages(valid, _package('TEST')),
+            _packages(_package('a', PackageId='id'), _package('b', PackageId='id')),
+            _packages(_package('a', 92233720368), _package('b', 1)),
+            {'Response': {'Data': {'Accounts': [{'CapacityRemain': 200}]}}},
+            {**page, 'Accounts': []}, {**page, 'Response': {}}, {**page, 'Error': {}},
+            {**page, 'TotalCount': 2}, {**page, 'TotalCount': True}, {**page, 'HasMore': True},
+            {**page, 'PageNumber': 2}, {**page, 'PageSize': 0}, {**page, 'NextToken': 'more'},
+            {'Packages': [valid], 'PageNumber': 1, 'PageSize': 1},
+            {**page, 'Ok': 1}, {**page, 'Success': False},
+            {**page, 'uid': 'b'}, {**page, 'UserId': None}, {**page, 'tenantId': 'company'},
+        ):
             with self.subTest(data=data), self.assertRaises(ValueError):
-                spendbalance.read_balance(_ok(data))
+                spendbalance.read_balance(_ok(data), uid='a')
+
+    def test_enterprise_negative_missing_and_malformed_remain_rejected(self):
         for data in ({'limitNum': -1, 'credit': 0}, {'limitNum': 3, 'credit': 4},
                      {'limitNum': 5}, {'limitNum': 5, 'credit': False}):
             with self.subTest(data=data), self.assertRaises(ValueError):

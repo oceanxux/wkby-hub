@@ -1,53 +1,43 @@
 'use client';
 
+import {useId, useState} from 'react';
+import {ChevronDown, X} from 'lucide-react';
+import {Popover, PopoverContent, PopoverTrigger} from '@/components/ui/popover';
 import {useT} from '@/lib/i18n/provider';
-import {fmtDateTime, fmtNumber} from '@/lib/format';
+import {fmtCreditDetail, fmtDate, fmtDateTime} from '@/lib/format';
 import {useNow} from '@/lib/use-now';
 import type {CreditExpiry} from '@/lib/types';
 import {groupExpiriesByDay} from '@/lib/display-prefs';
+import {upcomingExpiries} from '@/lib/dashboard-credits';
 
-/**
- * 积分到期倒计时。
- *
- * 为什么要做：积分按套餐分批过期（CycleEndTime），过期即作废。面板此前只显示
- * 余额合计，用户看不到「这笔钱什么时候没」，于是常有积分白白过期。上游选号时
- * 会把快过期的号排前面去优先消耗，但那解决不了「总量用不完」的情况——最终还是
- * 得让用户看得见到期时间。
- *
- * 只显示**最近一个**到期套餐的倒计时（列表由后端按到期时间升序给出），全部套餐
- * 明细放在悬停提示里：单元格里塞不下多行，而用户最需要知道的正是「最近的那笔
- * 还有多久」。
- *
- * 角标里**必须带上那笔的额度**，不能只写时间。积分是按套餐分批过期的，总额旁边
- * 只挂一个「8 天后到期」会被读成「这些积分全都 8 天后到期」——而更常见的情况是
- * 只有其中一小笔到期、大头还在后面。带上额度才读得出「总额里有多少马上要没」，
- * 悬停里也有逐笔明细与合计可对账。
- *
- * 颜色按紧迫度分档，让快到期的自己跳出来，而不是等用户逐个去算。
- */
-export function CreditCountdown({expiries}: {expiries?: CreditExpiry[] | null}) {
-  // 没有到期信息（套餐永不过期 / 尚未查到）时不渲染任何东西 —— 包括不订阅时钟。
-  // 拆成两层就是为了这个：useNow 是 hook，不能在提前 return 之后才调用。
-  // 角标按**本地自然日**合并后再取第一天（issue #434）：同一天到期的多笔会一起
-  // 作废，只显示最早那一笔会把「当天要没多少」低估（实测 90 + 100 + 100 只显示 90）。
-  // 悬停明细仍逐包列出——那是对账用的，不能合并。
-  const next = expiries ? groupExpiriesByDay(expiries)[0] : undefined;
-  if (!next) return null;
-  return <Countdown next={next} all={expiries ?? []} />;
+type Props = {
+  expiries?: CreditExpiry[] | null;
+  dailyGroup: boolean;
+  // 账号角标一直显示最近一天的合计（#434），仪表盘角标跟随偏好。
+  badgeByDay?: boolean;
+};
+
+export function CreditCountdown({expiries, dailyGroup, badgeByDay = true}: Props) {
+  if (!Array.isArray(expiries) || !expiries.length) return null;
+  return <Countdown items={expiries} dailyGroup={dailyGroup} badgeByDay={badgeByDay} />;
 }
 
-function Countdown({next, all}: {next: CreditExpiry; all: CreditExpiry[]}) {
+function Countdown({items, dailyGroup, badgeByDay}: {
+  items: CreditExpiry[]; dailyGroup: boolean; badgeByDay: boolean;
+}) {
   const t = useT();
-  // 用渲染时刻粗算一次剩余时间，只用来决定刷新频率（精度要求 = 文案变化频率）：
-  // 最后一分钟必须秒级，否则「即将到期」出现得不及时；再往后分钟级足够，
-  // 一秒一次纯属让几十上百行账号跟着空转。
-  //
-  // 阈值取 120 秒而非 60：这个判断只在每次刷新时重做，分钟级档最坏会晚 60 秒
-  // 才发现自己该升级到秒级，留一倍余量才能保证进最后一分钟时已经是秒级在跑。
-  const roughLeft = next.at - Math.floor(Date.now() / 1000);
-  const now = useNow(roughLeft < 120 ? 1000 : 60_000);
+  const id = useId();
+  const [open, setOpen] = useState(false);
+  const [breakdown, setBreakdown] = useState(false);
+  // 先逐包排除已失效的部分。不能把日合计当成一笔在当天最早的时刻全部作废。
+  const now = Math.floor(Date.now() / 1000);
+  const expiries = upcomingExpiries(items, now);
+  const days = groupExpiriesByDay(expiries);
+  const next = badgeByDay ? days[0] : expiries[0];
+  useNow(next && next.at - now < 120 ? 1000 : 60_000);
+  if (!next) return null;
 
-  const left = next.at - Math.floor(now / 1000);
+  const left = next.at - now;
   // 三档紧迫度：1 天内红 → 7 天内琥珀 → 更远常规色。
   // 分档的意义在于「一眼看出哪笔该先花掉」；全列都染成暖色就等于没有优先级。
   const cls =
@@ -57,25 +47,60 @@ function Countdown({next, all}: {next: CreditExpiry; all: CreditExpiry[]}) {
         ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
         : 'bg-muted text-muted-foreground';
 
-  // 明细：每条「额度 · 到期时刻（本地时区）」。时刻用绝对时间，
-  // 用户要拿它跟腾讯官网/客服对账，倒计时只解决紧迫感。
-  const lines = all.map((e) => `${fmtNumber(e.amount)} · ${fmtDateTime(e.at)}`);
-  const total = all.reduce((sum, e) => sum + e.amount, 0);
+  const total = fmtCreditDetail(expiries.reduce((sum, e) => sum + e.amount, 0));
+  const title = t('credit.expiryTipTitle', {total});
+  const tip = dailyGroup ? days : expiries;
+  const note = t('credit.expiryTipNote', {time: fmtDateTime(next.at)});
+  // 短列表可直接悬停阅读。触屏和长列表都能点击查看完整的可滚动明细。
+  const preview = tip.slice(0, 12).map(e =>
+    `${fmtCreditDetail(e.amount)} · ${dailyGroup ? fmtDate(e.at) : fmtDateTime(e.at)}`);
+  if (tip.length > preview.length) preview.push('…');
+  const grouped = dailyGroup && !breakdown;
 
   return (
-    <span
-      className={`rounded-full px-1.5 py-0.5 text-[10px] leading-3 tabular-nums ${cls}`}
-      title={[
-        t('credit.expiryTipTitle', {total: fmtNumber(total)}),
-        ...lines,
-        '',
-        t('credit.expiryTipNote'),
-      ].join('\n')}
-    >
-      {/* 额度在前、时间在后：读作「这么多，还有这么久到期」。反过来只写时间的话
-          会被当成整列总额的到期时间（见文件头注释）。 */}
-      {fmtNumber(next.amount)} · {countdownText(t, left)}
-    </span>
+    <Popover open={open} onOpenChange={value => { setOpen(value); setBreakdown(false); }}>
+      <PopoverTrigger asChild>
+        <button type="button"
+          className={`inline-flex min-h-6 items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[11px] font-medium leading-4 tabular-nums hover:ring-1 hover:ring-current focus-visible:outline-2 focus-visible:outline-ring ${cls}`}
+          title={[title, ...preview, '', note].join('\n')}
+        >
+          {fmtCreditDetail(next.amount)} · {countdownText(t, left)}
+          <ChevronDown aria-hidden className="size-3 shrink-0" />
+        </button>
+      </PopoverTrigger>
+      {open && (
+        <PopoverContent align="start" sideOffset={6} collisionPadding={12} aria-labelledby={id}
+          className="flex max-h-[var(--radix-popover-content-available-height)] w-[min(21rem,calc(100vw-2rem))] flex-col gap-2 overflow-auto p-3">
+          <div className="flex items-center justify-between gap-2">
+            <h3 id={id} className="text-sm font-semibold tabular-nums">{title}</h3>
+            <button type="button" aria-label={t('common.close')} onClick={() => setOpen(false)}
+              className="grid size-7 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-muted">
+              <X aria-hidden className="size-4" />
+            </button>
+          </div>
+          <p className="text-xs leading-5 text-muted-foreground">{note}</p>
+          {dailyGroup && (
+            <div className="grid grid-cols-2 rounded-lg bg-muted p-1">
+              {(['expiryByDay', 'expiryByBatch'] as const).map((key, i) => (
+                <button key={key} type="button" aria-pressed={breakdown === (i === 1)}
+                  className="min-h-7 rounded-md px-1 text-xs font-medium text-muted-foreground aria-pressed:bg-background aria-pressed:text-foreground aria-pressed:shadow-sm"
+                  onClick={() => setBreakdown(i === 1)}>
+                  {t(`credit.${key}`)}
+                </button>
+              ))}
+            </div>
+          )}
+          <ul className="max-h-[min(48dvh,20rem)] min-h-16 divide-y divide-border/60 overflow-y-auto overscroll-contain pe-1 text-xs tabular-nums">
+            {(grouped ? days : expiries).map((e, index) => (
+              <li key={`${e.at}:${index}`} className="flex items-center justify-between gap-2 py-2">
+                <span className="text-muted-foreground">{grouped ? fmtDate(e.at) : fmtDateTime(e.at)}</span>
+                <span className="break-all text-end font-medium">{fmtCreditDetail(e.amount)}</span>
+              </li>
+            ))}
+          </ul>
+        </PopoverContent>
+      )}
+    </Popover>
   );
 }
 

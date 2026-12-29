@@ -15,7 +15,7 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// /v1/tools/search —— agenttool web search 透传（账号池轮转 + 15001 配额冷却）
+// /v1/tools/search —— 搜索前选择可用账号，收到配额或登录拒绝后直接返回。
 // ---------------------------------------------------------------------------
 
 // toolSearchRequest /v1/tools/search 入站请求体。
@@ -111,7 +111,7 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 	var guard creditChecks
 	var lastBody string
 	var lastStatus int
-	quotaExhausted := 0 // 15001 计数：全部号配额耗尽时末端语义化
+	var lastErr *upstream.Error
 
 	for i := 0; i < h.cfg.MaxRotate; i++ {
 		acct := h.cfg.Pool.PickExcludingForRealm(tried, "", req.Realm)
@@ -122,7 +122,9 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 		tried[acct.UID] = true
 		var resp *upstream.AgentToolSearchResponse
 		var err error
+		var origin dispatchIdentity
 		if !guard.submit(r.Context(), h, acct, true, "", func() {
+			origin = captureIdentity(acct)
 			setSearchAccount(w, r, acct.UID)
 			resp, err = h.cfg.Upstream.AgentToolSearch(r.Context(), acct, upReq)
 		}) {
@@ -137,30 +139,47 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 
 		var uerr *upstream.Error
 		if errors.As(err, &uerr) {
-			// A scoped client must see provider throttling and credential failures.
-			if single || h.cfg.Pool.SingleAccountEnabled() {
-				h.applyErrorPolicy(acct.UID, uerr.Kind, uerr.Msg, "", uerr)
-				h.singleRetryAfter(w, req.Realm, "")
+			if upstream.StopAuthDispatch(uerr.Kind) {
+				h.noteAuthFailure(acct, uerr.Kind, false, origin)
+				writeSearchAuthFailure(w, uerr)
+				return
+			}
+			if explicitCreditRefusal(uerr) {
+				h.applyErrorPolicy(acct.UID, uerr.Kind, uerr.Msg, "", uerr, origin.scope)
+				reason := h.availability(w, req.Realm, "", uerr)
+				if reason == "" {
+					reason = "credit_exhausted"
+				}
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Insufficient upstream credits.", "reason": reason})
+				return
+			}
+			// 任何模式都保留上游的等待或拒绝，不重新提交搜索。
+			if single || h.cfg.Pool.SingleAccountEnabled() || uerr.StopsReplay() || (uerr.Status >= 200 && uerr.Status < 300) {
+				h.applyErrorPolicy(acct.UID, uerr.Kind, uerr.Msg, "", uerr, origin.scope)
 				status := uerr.Status
-				if uerr.Kind == upstream.ErrSoftRate {
+				if uerr.Kind == upstream.ErrSoftRate || uerr.Kind == upstream.ErrUpstreamQueue {
 					status = http.StatusTooManyRequests
 				} else if status < 400 || status > 599 {
 					status = http.StatusBadGateway
 				}
-				writeJSON(w, status, map[string]any{"error": "search request was rejected"})
+				response := map[string]any{"error": "search request was rejected"}
+				setRetryAfter(w, uerr.RetryAfter)
+				if status == http.StatusServiceUnavailable || status == http.StatusTooManyRequests {
+					if reason := h.availability(w, req.Realm, "", uerr); reason != "" {
+						response["reason"] = reason
+					}
+				}
+				writeJSON(w, status, response)
 				return
 			}
 			lastStatus = uerr.Status
-			lastBody = uerr.Msg
+			lastErr, lastBody = uerr, uerr.Msg
+			if uerr.Status == 0 {
+				lastBody = "Search service unavailable."
+			}
 			switch uerr.Kind {
-			case upstream.ErrSoftRate, upstream.ErrAccountFault, upstream.ErrWafBlock,
-				upstream.ErrServer, upstream.ErrNotFound:
-				// 账号级可轮转故障：走既有错误策略（冷却/计数）+ 换号。
-				h.applyErrorPolicy(acct.UID, uerr.Kind, uerr.Msg, "", uerr)
-				h.cfg.Pool.NoteError(acct.UID)
-				continue
-			case upstream.ErrSessionDead, upstream.ErrAuthRejected:
-				h.applyErrorPolicy(acct.UID, uerr.Kind, uerr.Msg, "", uerr)
+			case upstream.ErrServer, upstream.ErrNotFound:
+				h.applyErrorPolicy(acct.UID, uerr.Kind, uerr.Msg, "", uerr, origin.scope)
 				continue
 			default:
 				// ErrClient / ErrBadParams / 其他：请求问题，不罚号不轮转，透传。
@@ -181,33 +200,32 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 
 		// 上游 200 但业务码非 0（搜索域的业务信封，如 15001）。
 		if resp.Code != 0 {
-			lastBody = resp.Msg
-			lastStatus = http.StatusTooManyRequests
 			if resp.IsQuotaExhausted() {
-				quotaExhausted++
-				// 15001 是账号级搜索日配额：软冷却该号（不熔断不禁用），换号重试。
-				// 固定时长软冷却（不走 CooldownSoftRate 的 streak 退避：搜索配额
-				// 与请求频率无关，固定 10 分钟即语义；恢复由上游日重置或冷却到期）。
-				h.cfg.Pool.Cooldown(acct.UID, pool.CoolSoft, toolSearchQuotaCooldown, "15001 web search quota")
-				if single || h.cfg.Pool.SingleAccountEnabled() {
-					h.singleRetryAfter(w, req.Realm, "")
-					writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "web search quota exhausted", "code": 15001})
-					return
+				// 上游为搜索日配额提供了明确的等待时间时，沿用它的截止时间。
+				// 没有明确指示时保留原有 10 分钟软冷却。
+				if resp.RetryAfter > 0 {
+					h.cfg.Pool.CooldownSoftRate(acct.UID, toolSearchQuotaCooldown, time.Now().Add(resp.RetryAfter), "15001 web search quota", origin.scope)
+				} else {
+					h.cfg.Pool.Cooldown(acct.UID, pool.CoolSoft, toolSearchQuotaCooldown, "15001 web search quota", origin.scope)
 				}
-				log.Printf("INFO: [server] search quota exhausted acct=%s, rotating", logfmt.Label(acct.UID, acct.Nickname))
-				continue
-			}
-			if single || h.cfg.Pool.SingleAccountEnabled() {
-				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "web search failed", "code": resp.Code})
+				if h.availability(w, req.Realm, "", nil) == "" {
+					setRetryAfter(w, resp.RetryAfter)
+				}
+				if single || h.cfg.Pool.SingleAccountEnabled() {
+					writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "web search quota exhausted", "code": 15001})
+				} else {
+					// 保留旧版多账号调用方使用的字符串错误码。
+					writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "web search quota exhausted", "code": "quota_web_search", "tried": 1})
+				}
 				return
 			}
-			// 其他业务码：原样透传（与 chat 的 error-passthrough 同哲学）。
-			writeJSON(w, http.StatusOK, resp)
+			// HTTP 200 携带非零业务码不属于成功，不返回部分结果。
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "web search failed", "code": resp.Code})
 			return
 		}
 
 		// 成功：原样透传上游信封（results/total_results/response_time_ms/provider）。
-		h.cfg.Pool.NoteSuccess(acct.UID)
+		h.cfg.Pool.NoteSuccessFor(acct, origin.current)
 		log.Printf("INFO: [server] search ok acct=%s results=%d ms=%d total=%s",
 			logfmt.Label(acct.UID, acct.Nickname), len(resp.Results), resp.ResponseTimeMs,
 			time.Since(start).Round(time.Millisecond))
@@ -215,28 +233,35 @@ func (h *Handler) toolSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if guard.denied > 0 && quotaExhausted == 0 && lastStatus == 0 && lastBody == "" {
+	if guard.refusal != nil {
+		setSearchAccount(w, r, guard.authUID)
+		if upstream.StopAuthDispatch(guard.refusal.Kind) {
+			writeSearchAuthFailure(w, guard.refusal)
+		} else {
+			writeJSON(w, guard.refusalStatus(w), map[string]string{"error": "credit check was rejected"})
+		}
+		return
+	}
+	if guard.denied > 0 && lastStatus == 0 && lastBody == "" {
 		reserveUnavailable(w)
 		return
 	}
-	// 轮转结束仍无成功。
-	if quotaExhausted > 0 {
-		// 全池搜索配额耗尽：429 + 语义化提示（DSH 插件按此提示用户）。
-		writeJSON(w, http.StatusTooManyRequests, map[string]any{
-			"error":  "web search quota exhausted on all available accounts (upstream code 15001); quota resets daily",
-			"code":   "quota_web_search",
-			"tried":  quotaExhausted,
-			"detail": lastBody,
-		})
-		return
-	}
-	h.singleRetryAfter(w, req.Realm, "")
 	status := http.StatusServiceUnavailable
 	if lastStatus >= 400 {
 		status = lastStatus
 	}
-	writeJSON(w, status, map[string]any{
+	response := map[string]any{
 		"error":  "no account available for web search",
 		"detail": lastBody,
-	})
+	}
+	if status == http.StatusServiceUnavailable || status == http.StatusTooManyRequests {
+		if reason := h.availability(w, req.Realm, "", lastErr); reason != "" {
+			response["reason"] = reason
+		}
+	}
+	writeJSON(w, status, response)
+}
+
+func writeSearchAuthFailure(w http.ResponseWriter, ue *upstream.Error) {
+	writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": ue.Msg, "code": ue.Kind.String()})
 }

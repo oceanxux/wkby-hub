@@ -153,10 +153,48 @@ export function errText(e: unknown): string {
   return fallback ? tp(fallback) : tp('请求失败');
 }
 
+// 重新登录或在其他标签页切换用户后，之前发出的请求可能才返回 401。
+// 这个编号只用于丢弃过时的跳转，不读取 Cookie，也不发起额外的会话校验。
+let sessionRevision = 0;
+const requestSessions = new WeakMap<AxiosRequestConfig, number>();
+http.interceptors.request?.use((config) => {
+  requestSessions.set(config, sessionRevision);
+  return config;
+}, undefined, {synchronous: true});
+
+function panelSessionExpired(error: AxiosError): boolean {
+  const response = error.response;
+  if (response?.status !== 401) return false;
+  const config = error.config ?? response.config;
+  const sentAt = config && requestSessions.get(config);
+  if (config?.signal?.aborted || (sentAt !== undefined && sentAt !== sessionRevision)) return false;
+  // 业务接口也可能透传上游的 401。只有面板鉴权层的标记能让它触发登出。
+  const headers = response.headers;
+  const marker = typeof headers?.get === 'function' ? headers.get('X-WorkBuddy-Session')
+    : headers?.['x-workbuddy-session'] ?? headers?.['X-WorkBuddy-Session'];
+  if (marker === 'invalid') return true;
+  // 旧服务没有标记，只有专用于校验登录态的 /me 可以兼容判断。
+  const detail = (response.data as {detail?: unknown})?.detail;
+  return config?.url === '/api/me' && typeof detail === 'string'
+    && ['未登录', '登录状态已失效，请重新登录', '登录已超时（长时间未操作），请重新登录'].includes(detail);
+}
+
 http.interceptors.response.use(
-  (r) => r,
+  (r) => {
+    if (['/api/me', '/api/login', '/api/logout', '/api/sessions/revoke'].includes(r.config.url ?? '')) {
+      sessionRevision += 1;
+    }
+    return r;
+  },
   (error: AxiosError) => {
-    if (error.response?.status === 401 && typeof window !== 'undefined') {
+    const expired = panelSessionExpired(error);
+    if (!expired && error.response?.status === 401 && (error.config ?? error.response.config)?.url === '/api/me') {
+      // AuthProvider 也会单独处理 /me 的 401。网关挑战或旧会话的迟到响应
+      // 只能算校验未完成，交给它现有的网络失败处理，保留已确认的身份。
+      return Promise.reject(new Error(tp('请求失败'), {cause: error}));
+    }
+    if (typeof window !== 'undefined' && expired) {
+      sessionRevision += 1;
       // 会话失效：清掉缓存的登录态，避免仍显示管理员入口。
       // `hadSession` 决定要不要说「会话已过期」：首次访问本来就没有会话，
       // 那是「请登录」而不是「过期了」（用户会以为面板坏了）。
@@ -204,12 +242,27 @@ const del = async <T>(url: string): Promise<T> => (await http.delete<T>(url)).da
 
 /* ── 鉴权 ───────────────────────────────────────────── */
 export const authApi = {
-  me: async (signal?: AbortSignal) => (await http.get<Me>('/api/me', {signal})).data,
-  login: (username: string, password: string) =>
-    post<{ok: boolean; username: string; role: string}>('/api/login', {username, password}),
-  logout: () => post<{ok: boolean}>('/api/logout'),
+  // 跨标签页切换或从页面快照恢复后，上一会话的响应不能再主导跳转。
+  sessionChanged: () => { sessionRevision += 1; },
+  me: async (signal?: AbortSignal) => (await http.get<Me>('/api/me', {signal, timeout: 12000})).data,
+  login: async (username: string, password: string) => {
+    const result = await post<{ok: boolean; username: string; role: string}>('/api/login', {username, password});
+    if (result?.ok !== true) throw new Error(t('login.verifyFailed'));
+    return result;
+  },
+  logout: async () => {
+    const result = await post<{ok: boolean}>('/api/logout');
+    if (result?.ok !== true) throw new Error(t('login.unconfirmedLogout'));
+    return result;
+  },
   /** 吊销当前用户的**全部**会话（含本机）——服务端递增会话版本，所有 cookie 立即失效。 */
-  revokeSessions: () => post<{ok: boolean; relogin_required: boolean}>('/api/sessions/revoke'),
+  revokeSessions: async () => {
+    const result = await post<{ok: boolean; relogin_required: boolean}>('/api/sessions/revoke');
+    if (result?.ok !== true || result.relogin_required !== true) {
+      throw new Error(t('login.unconfirmedRevoke'));
+    }
+    return result;
+  },
 };
 
 /* ── 账号 ───────────────────────────────────────────── */
@@ -258,6 +311,51 @@ export interface AuthStartResult {
     /** 面板里被「临时停用」：重登只刷凭证，不会自动启用它 */
     panel_disabled: boolean;
   };
+}
+
+/** 面板本地记录的单号流水。日期和明细时间都以面板服务器为准。 */
+export interface AccountCreditFlow {
+  day: string;
+  today: string;
+  income: number;
+  expense: number;
+  net: number;
+  missing_credit: number;
+  ambiguous: boolean;
+  total: number;
+  page: number;
+  page_size: number;
+  items: {
+    ts: number;
+    time: string;
+    kind: 'income' | 'expense';
+    credits: number | null;
+    model: string | null;
+  }[];
+}
+
+export type OfficialUsagePeriod = 'today' | '7d' | 'month';
+
+/** 仅含官方用量汇总。day 是服务器截止日，未取全时 credits 是 sampled 条记录的小计。 */
+export interface OfficialUsage {
+  ok: boolean;
+  code: number;
+  day: string;
+  period?: OfficialUsagePeriod;
+  start_day?: string;
+  total: number | null;
+  sampled: number;
+  credits: number | null;
+  complete: boolean;
+  cached: boolean;
+}
+
+export interface CheckinStatus {
+  ok: boolean;
+  code: number;
+  message: string;
+  active: boolean | null;
+  today_checked_in: boolean | null;
 }
 
 export const accountApi = {
@@ -396,9 +494,9 @@ export const accountApi = {
           to: {id: number | null; name: string}}>(
       `/api/accounts/${encodeURIComponent(file)}/move${groupQs(upstreamId)}`,
       {to_upstream_id: toUpstreamId}),
-  /** 临时禁用 / 启用账号（issue #21）：改文件名 + 触发上游重载。 */
+  /** 上游状态位和改名停用对自动任务的影响不同，以服务端的实际操作为准。 */
   setDisabled: (file: string, disabled: boolean, upstreamId?: number | null) =>
-    post<{ok: boolean; file: string; disabled: boolean; changed: boolean;
+    post<{ok: boolean; file: string; disabled: boolean; changed: boolean; via?: 'manual_disabled' | 'rename';
           reload_triggered: boolean; message: string}>(
       `/api/accounts/${encodeURIComponent(file)}/disabled${groupQs(upstreamId)}`, {disabled}),
   /**
@@ -439,6 +537,34 @@ export const accountApi = {
       results: {ok: boolean; file: string; uid?: string; message?: string}[];
       reload_triggered: boolean;
     }>('/api/accounts/batch-delete', {files, upstream_id: upstreamId ?? undefined}),
+  creditFlow: async (
+    file: string, upstreamId: number | null, revision: string,
+    day: string | undefined, page: number, signal: AbortSignal,
+  ) => {
+    const params = new URLSearchParams(groupQs(upstreamId));
+    params.set('account_revision', revision);
+    if (day) params.set('day', day);
+    params.set('page', String(page));
+    return (await http.get<AccountCreditFlow>(
+      `/api/accounts/${encodeURIComponent(file)}/credit-flow?${params}`, {signal},
+    )).data;
+  },
+  officialUsage: async (
+    file: string, upstreamId: number | null, signal: AbortSignal, period: OfficialUsagePeriod = 'today', revision?: string,
+  ) => {
+    const params = new URLSearchParams(groupQs(upstreamId));
+    if (period !== 'today') params.set('period', period);
+    if (revision) params.set('account_revision', revision);
+    const qs = params.toString();
+    return (await http.get<OfficialUsage>(
+      `/api/accounts/${encodeURIComponent(file)}/official-usage${qs ? '?' + qs : ''}`, {signal},
+    )).data;
+  },
+  /** 管理员按需查询。关闭浮层、切换账号或分组时取消旧请求。 */
+  checkinStatus: async (file: string, upstreamId?: number | null, signal?: AbortSignal) =>
+    (await http.get<CheckinStatus>(
+      `/api/accounts/${encodeURIComponent(file)}/checkin-status${groupQs(upstreamId)}`, {signal},
+    )).data,
   checkin: (file: string, upstreamId?: number | null) =>
     post<{
       ok: boolean;
@@ -582,9 +708,12 @@ export const accountApi = {
   keepTaskScheduler: (keep: 'upstream' | 'panel') =>
     put<TaskSchedulerApply>('/api/accounts/task-scheduler', {keep}),
   /** 立即执行一次某个每日任务（不等定时） */
-  runDailyTask: (task: DailyTask) =>
-    post<{ok: boolean; message: string; task: string; plan: DailyPlan}>(
-      '/api/accounts/daily-plan/run', {task}),
+  runDailyTask: async (...args: [task: Exclude<DailyTask, 'full'>] | [task: 'full', confirm: true]) => {
+    const [task, confirm] = args;
+    if (task === 'full' && confirm !== true) throw new Error(t('accounts.dailyFullWarn'));
+    return post<{ok: boolean; message: string; task: string; plan: DailyPlan}>(
+      '/api/accounts/daily-plan/run', task === 'full' ? {task, confirm} : {task});
+  },
   /** 强制清除账号级冷却、熔断/降权与模型级限流（会重启一次上游）。 */
   clearCooling: (file: string, upstreamId?: number | null) =>
     post<{ok: boolean; message: string; uid?: string; backup?: string}>(
@@ -725,6 +854,8 @@ export type UpstreamWrite = {
    * 添号 / 移动账号；空串 = 该分组只用于密钥转发。
    */
   auth_dir?: string;
+  local_single_account?: boolean;
+  local_expiring_first?: boolean;
   /** 该分组上游实例的容器名（可选）：「重启该分组」按它 docker restart。 */
   container?: string;
 };
@@ -765,21 +896,22 @@ export const keyApi = {
     post<{checked: boolean; unknown: string[]; reason?: string}>(
       '/api/keys/check-models', {models, realm}),
   /**
-   * 把一把**刚创建**的密钥导出为客户端配置片段（cc-switch / ZCode）。
-   *
-   * 必须传明文 `token`：面板只存哈希，库里拿不回明文——这个端点的存在前提
-   * 就是「调用方此刻手里有明文」。因此它只在一次性展示弹窗里被调用，
-   * 密钥列表那行（只有 prefix）导不出来。
+   * 用新建弹窗里的密钥导出配置。明文只放在 POST 正文，不自动调用 reveal。
+   * OpenCode 和 Claude Code 仅返回 JSON，cc-switch / ZCode 另有本机导入操作。
+   * 服务端 ExportIn / ImportIn 按 snake_case 取值，未识别的字段会被忽略。
    */
-  exportConfig: (body: {
-    client: 'ccswitch' | 'zcode';
+  exportConfig: ({baseUrl, providerName, defaultModel, ...body}: {
+    client: KeyExportResult['client'];
+    realm?: 'cn' | 'global';
     token: string;
     app?: 'claude' | 'codex';
     baseUrl?: string;
     providerName?: string;
     models?: string[];
     defaultModel?: string;
-  }) => post<KeyExportResult>('/api/keys/export', body),
+  }) => post<KeyExportResult>('/api/keys/export', {
+    ...body, base_url: baseUrl, provider_name: providerName, default_model: defaultModel,
+  }),
   /**
    * 本机导入的可用状态（**只读探测**，不写任何东西）。
    *
@@ -801,7 +933,7 @@ export const keyApi = {
    * 403 = 开关没开或不是本机访问；404 = 本机没装该客户端；
    * 409 = 客户端正在运行（或探测不到），退出客户端后可重试。
    */
-  importLocal: (body: {
+  importLocal: ({baseUrl, providerName, defaultModel, setCurrent, closeRunning, ...body}: {
     client: 'ccswitch' | 'zcode';
     token: string;
     app?: 'claude' | 'codex';
@@ -821,7 +953,10 @@ export const keyApi = {
      * 关掉前会先确认定位得到它的可执行文件——关掉却拉不起来比不改更糟。
      */
     closeRunning?: boolean;
-  }) => post<KeyImportResult>('/api/keys/import-local', body),
+  }) => post<KeyImportResult>('/api/keys/import-local', {
+    ...body, base_url: baseUrl, provider_name: providerName, default_model: defaultModel,
+    set_current: setCurrent, close_running: closeRunning,
+  }),
   /**
    * 自动检测客户端装在哪（「自动检测」按钮）。
    *

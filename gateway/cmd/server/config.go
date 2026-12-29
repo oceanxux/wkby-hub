@@ -200,6 +200,8 @@ type Config struct {
 		// ExpiringSoon 快过期积分窗口（如 "168h"=7天）：签到查余额时，到期时间在此窗口内
 		// 的积分被标记为"快过期"，选号优先消耗（issue:积分过期）。空/0 = 禁用分桶。
 		ExpiringSoon string `json:"expiring_soon"`
+		// ExpiringFirst 仅在首次分配时优先消耗最早到期的积分。默认关闭。
+		ExpiringFirst bool `json:"expiring_first"`
 		// CostExploreInterval costTier 条件探索窗口（issue #136 方案 a′）：tier 0
 		// 垄断层存在且 tier 1 有成员时，距上次探索 ≥ 窗口则本次 pick 生效层切
 		// tier 1-only（探索=搭车改道，零新增上游请求；成功即毕业，失败走既有
@@ -310,7 +312,7 @@ func decodeConfig(raw []byte) (*Config, error) {
 		if err := json.Unmarshal(raw, c); err != nil {
 			return nil, fmt.Errorf("parse config: %w", err)
 		}
-		if err := validateSingleAccount(raw); err != nil {
+		if err := validatePoolFlags(raw); err != nil {
 			return nil, err
 		}
 		if err := validatePromptShape(raw, "config"); err != nil {
@@ -576,9 +578,9 @@ func (c *Config) normalize() error {
 	if c.Pool.IdleWeightMax <= 0 {
 		c.Pool.IdleWeightMax = 5.0
 	}
-	// 快过期窗口：空值回落默认 168h（Default 已置；此兜底覆盖显式 ""）；显式 "0"/负值 = 禁用分桶。
+	// 缺省时 Default 已设置 168h。显式留空与 "0" 一样关闭临期分桶。
 	if c.Pool.ExpiringSoon == "" {
-		c.Pool.ExpiringSoon = "168h"
+		c.Pool.ExpiringSoon = "0"
 	}
 	if c.ExpiringSoonDur, err = time.ParseDuration(c.Pool.ExpiringSoon); err != nil {
 		return fmt.Errorf("pool.expiring_soon: %w", err)

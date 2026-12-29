@@ -14,7 +14,7 @@
  * 与「判定可用性分档」都收在这里，两页只负责**各自怎么画**，不再各自判断。
  *
  * 注意分档顺序**不可随意调整**，它编码了优先级：
- *   disabled → expired → unknown → cooling → neverSucceeded → notLoaded → online
+ *   realmUnavailable → disabled → expired → unknown → cooling → neverSucceeded → notLoaded → online
  * 例如「上游状态取不到」必须早于「不在池里」——否则会把「看不到上游」
  * 误报成「账号文件坏了」（这个误报曾经真实发生过，见下）。
  *
@@ -30,10 +30,11 @@
  * 模块的**值**，测试就会以「找不到模块」失败，或者逼着全仓库改成 `.ts` 后缀。
  * 要复用别的模块的函数，就把那个模块也做成零运行时依赖的。
  */
-import type {Account, UpstreamEndpoint, UpstreamStatus} from './types';
+import type {Account, CreditsMeta, UpstreamEndpoint, UpstreamStatus} from './types';
 
 /** 账号当前的可用性分档 */
 export type AvailabilityTier =
+  | 'realmUnavailable'
   | 'disabled'
   /** 本面板主动临时禁用（issue #21）：文件名带 .disabled，上游不加载它 */
   | 'disabledByPanel'
@@ -41,6 +42,7 @@ export type AvailabilityTier =
   | 'manualDisabled'
   /** 积分查询或刷新令牌连续收到认证拒绝，积分快照不可信 */
   | 'needsRelogin'
+  | 'creditRestricted'
   | 'riskPaused'
   | 'expired'
   /** 本次读不到上游状态，运行时字段全部未知（`upstream.connected !== true`） */
@@ -65,30 +67,71 @@ export function mergePoolStatus(
   accounts: Account[],
   upstream: UpstreamStatus | null,
 ): Account[] {
-  const pool = new Map<string, Record<string, unknown>>();
-  for (const item of upstream?.accounts ?? []) {
-    const uid = String(
-      (item as Record<string, unknown>).uid ?? (item as Record<string, unknown>).UID ?? '',
-    );
-    if (uid) pool.set(uid, item as Record<string, unknown>);
+  // 空数组表示确认没有账号。缺少列表、格式错误或残缺的条目无法证明账号未入池。
+  const pool = new Map<string, Map<string, Record<string, unknown>>>();
+  const rows = upstream?.connected === true && Array.isArray(upstream.accounts) ? upstream.accounts : null;
+  const ambiguous = new Set(rows && Array.isArray(upstream?.ambiguous_uids) ? upstream.ambiguous_uids : []);
+  let poolKnown = rows !== null;
+  for (const item of rows ?? []) {
+    const raw = item?.uid ?? item?.UID;
+    const uid = typeof raw === 'string' || typeof raw === 'number' ? String(raw).trim() : '';
+    if (!uid) {
+      poolKnown = false;
+      continue;
+    }
+    const realm = String(item.realm ?? item.Realm ?? '').trim();
+    const versions = pool.get(uid) ?? new Map<string, Record<string, unknown>>();
+    if (versions.has(realm)) ambiguous.add(uid);
+    versions.set(realm, item);
+    pool.set(uid, versions);
   }
-  const poolKnown = upstream?.connected === true;
   return accounts.map((a) => {
-    // 上游状态取不到 → 不判断它在不在池里，如实标成「未知」
-    if (!poolKnown) return {...a, in_pool: undefined, poolUnknown: true};
-    const p = pool.get(a.uid);
+    const versions = pool.get(a.uid);
+    // 存量上游不带版本时只接受唯一的那一项。不同版本、重名文件或重复的
+    // 上游记录都不能用来判断当前文件已失效，也不能作为重新登录的目标。
+    const p = versions?.get(a.realm ?? 'cn') ?? (versions?.size === 1 ? versions.get('') : undefined);
+    if (isAccountAmbiguous(a) || ambiguous.has(a.uid) || (versions && !p)
+        || (p && 'enterprise_id' in p && String(p.enterprise_id ?? '') !== (a.enterprise_id ?? ''))) {
+      return {
+        ...a, invalid_reason_code: 'ambiguous_identity', in_pool: false, poolUnknown: false,
+        checkin_supported: false, credits: null, creditRestricted: false, needs_relogin: false,
+        disabled: null, disabled_reason: '', auth_status: null, manual_disabled: null, manual_reason: '',
+        cooling: null, cool_reason: '', cool_remaining_sec: null, rate_limited_models: [],
+        healthy: null, refresh_risk: null, success_count: null, err_total: null, in_flight: null,
+      } satisfies Account;
+    }
+    if (p && typeof p.refresh_succeeded_at === 'number' && typeof a.refresh_succeeded_at === 'number'
+        && p.refresh_succeeded_at !== a.refresh_succeeded_at) {
+      return {...a, in_pool: undefined, poolUnknown: true};
+    }
+    if (!p && !poolKnown) return {...a, in_pool: undefined, poolUnknown: true};
     // in_pool 由**本次这份上游快照**判定，而不是沿用后端那个标记：
     // 本页其余状态字段都取自这一份数据，若单独用另一时刻的标记，两者可能
     // 互相矛盾（它们是两次 /status 调用的结果）。没进池的账号保留本地字段
     // （含 invalid_reason），交给徽章如实展示。
     if (!p) return {...a, in_pool: false, poolUnknown: false};
+    const reason = typeof p.disabled_reason === 'string' ? p.disabled_reason : '';
     return {
       ...a,
+      ...(p.realm_unavailable === true ? {realm_unavailable: true, checkin_supported: false, credits: null} : {}),
       in_pool: true,
       poolUnknown: false,
       healthy: typeof p.healthy === 'boolean' ? p.healthy : null,
       disabled: typeof p.disabled === 'boolean' ? p.disabled : null,
-      disabled_reason: typeof p.disabled_reason === 'string' ? p.disabled_reason : '',
+      disabled_reason: reason,
+      // 账号列表有短时缓存。不能把上一轮的认证结论覆盖到刚恢复的账号上。
+      creditRestricted: creditQueryRestricted(a),
+      auth_status: p.disabled === true && a.disabled === true && reason === (a.disabled_reason ?? '')
+        ? a.auth_status : null,
+      cool_reason: p.cooling === true && typeof p.cool_reason === 'string' ? p.cool_reason : '',
+      // Go 的 omitempty 会省略 0 和空数组，缺少字段也要清掉旧计数和旧限流。
+      success_count: typeof p.success_count === 'number' ? p.success_count : null,
+      err_total: typeof p.err_total === 'number' ? p.err_total : null,
+      last_success: typeof p.last_success === 'string' ? p.last_success : null,
+      cool_remaining_sec: typeof p.cool_remaining_sec === 'number' && p.cool_remaining_sec > 0
+        ? p.cool_remaining_sec : null,
+      rate_limited_models: Array.isArray(p.rate_limited_models)
+        ? p.rate_limited_models.filter((m) => typeof m?.model === 'string') : [],
       // 上游的手动停用状态位（issue #45）。取的是**这份快照**的值——用户点了
       // 停用后状态位由上游持有，本页靠心跳拿到新值；不取的话徽章要等下次整页
       // 刷新才更新，点了按钮看着没反应。
@@ -139,10 +182,11 @@ export function isDegraded(a: Account): boolean {
  * 存在」：前端拿到的快照可能已经过时，字段还在、窗口早过了。
  */
 export function rateLimitedModels(a: Account): {model: string; reason: string}[] {
-  const rows = a.rate_limited_models ?? [];
+  const rows = Array.isArray(a.rate_limited_models) ? a.rate_limited_models : [];
   const now = Date.now();
   return rows
     .filter((m) => {
+      if (typeof m?.model !== 'string') return false;
       // 上游 /status 同时给两个时间（issue #409）：
       //   · until    —— 网关本地冷却截止，会被 soft_rate_max 截断；
       //   · reset_at —— 上游真实额度重置（未截断，通常远晚于 until）。
@@ -205,6 +249,8 @@ export function availabilityGroup(tier: AvailabilityTier): AvailabilityGroup {
     case 'manualDisabled':
       return 'stopped';
     case 'disabled':
+    case 'realmUnavailable':
+    case 'creditRestricted':
     case 'riskPaused':
     case 'expired':
     case 'neverSucceeded':
@@ -234,9 +280,19 @@ export function availabilityGroupLabelKey(group: AvailabilityGroup): string {
   }
 }
 
+/** 只认服务端的结构化结论。旧版未提供时沿用原有判定。 */
+export function isRealmUnavailable(a: Account): boolean {
+  return a.realm_unavailable === true || a.invalid_reason_code === 'realm_unavailable';
+}
+
+export function isAccountAmbiguous(a: Account): boolean {
+  return a.invalid_reason_code === 'ambiguous_identity';
+}
+
 /** #581 单次签到与批量签到分开。停用转发或关闭自动任务不妨碍手动单签。 */
 export function canCheckin(a: Account, mode: 'single' | 'batch'): boolean {
-  if (a.checkin_supported === false || a.disabled || a.needs_relogin || a.is_expired) return false;
+  if (isRealmUnavailable(a) || isAccountAmbiguous(a) || a.checkin_supported === false || a.disabled || isAccountBanned(a) || sessionInvalid(a)
+      || authCooling(a) || creditQueryRestricted(a) || a.is_expired) return false;
   if (mode === 'single' && !String(a.uid ?? '').trim()) return false;
   if (a.refresh_risk?.needs_review || (a.refresh_risk?.until ?? 0) * 1000 > Date.now()) return false;
   if (a.invalid_reason && !(a.disabled_by_panel && a.invalid_reason_code === 'panel_disabled')) {
@@ -247,15 +303,18 @@ export function canCheckin(a: Account, mode: 'single' | 'batch'): boolean {
 
 /** 该账号的可用性分档（顺序即优先级，见模块注释）。 */
 export function availabilityOf(a: Account): AvailabilityTier {
+  // 版本恢复后继续显示原有停用或认证状态，不改写账号的状态位。
+  if (isRealmUnavailable(a)) return 'realmUnavailable';
+  if (isAccountAmbiguous(a)) return 'notLoaded';
   // 面板主动停用要**先于**其它判定：这类账号必然不在池里（上游不加载它），
   // 若不先判就会落到 notLoaded，显示成「未加载 / 账号文件可能有问题」——
   // 而它其实是用户自己刚点的「停用」，看着像故障（实测会在界面上造成这种误导）。
   if (a.disabled_by_panel) return 'disabledByPanel';
-  // 明确被上游限制使用时，重新扫码和手动启用都无法恢复。旧登录标记和手动
-  // 停用位可能同时存在，不能让它们遮住限制原因或把该账号送进重登队列。
+  // 限制不能靠重登解除。人工停用也不能因为一次认证失败被拉进恢复队列。
   if (!isAccountBanned(a)) {
-    if (a.needs_relogin === true) return 'needsRelogin';
     if (a.manual_disabled === true) return 'manualDisabled';
+    if (!a.disabled && creditQueryRestricted(a)) return 'creditRestricted';
+    if (sessionInvalid(a)) return 'needsRelogin';
   }
   if (a.disabled === true) return 'disabled';
   // 「看不到上游」必须早于「不在池里」，以免误报账号文件损坏。
@@ -274,16 +333,65 @@ export function availabilityOf(a: Account): AvailabilityTier {
   return 'online';
 }
 
-/**
- * 分档对应的文案键。**两页共用同一套文案**——这正是为了让两处说法逐字一致；
- * 各写各的字符串，迟早又会出现「一个叫在线、一个叫正常」这种漂移。
- */
-/** 11140 也用于模型限流；只按封禁语义判断，不能只看错误码。 */
+/** 余额查询单独受限时，/accounts 不会给上游设置 disabled 位。 */
+export function creditQueryRestricted(a: Account) {
+  return a.creditRestricted === true || (a.auth_status === 'account_restricted'
+    && !a.disabled && !a.disabled_reason);
+}
+
+/** 两个请求可能跨过一次重登或凭证刷新。旧服务两边都没有版本，仍按原方式合并。 */
+export function creditMatchesAccount(a: Account, meta?: CreditsMeta): boolean {
+  return !isAccountAmbiguous(a) && (meta?.account_revision === undefined ||
+    (!!meta.account_revision && meta.account_revision === a.account_revision));
+}
+
+/** 仪表盘的余额表独立于账号列表，旧的余额和受限标记必须一起作废。 */
+export function withCreditStatus<T extends Account>(a: T, meta?: CreditsMeta): T & {creditRevisionMismatch?: boolean} {
+  if (!creditMatchesAccount(a, meta)) return {...a, creditRevisionMismatch: true};
+  return meta?.auth_status === 'account_restricted' ? {...a, creditRestricted: true} : a;
+}
+
+/** 旧上游只给已禁用账号固定短原因。单独的 401 / 11140 都不足以定性。 */
+function authStatus(a?: Account): Account['auth_status'] {
+  if (!a) return null;
+  if (a.disabled_by_panel && a.auth_status && !creditQueryRestricted(a)) return a.auth_status;
+  if (!a.disabled && !a.cooling) return null;
+  // 独立分组在冷却期间给出固定认证原因，其他限流和网络错误不进入重登队列。
+  const reason = String((a.disabled ? a.disabled_reason : a.cool_reason) || '').trim();
+  if (/11128|11-128|channel check|渠道校验/i.test(reason)) return null;
+  if ((a.disabled && a.auth_status === 'account_restricted') || a.auth_status === 'token_revoked'
+      || a.auth_status === 'token_expired' || a.auth_status === 'session_dead'
+      || a.auth_status === 'auth_rejected') return a.auth_status;
+  if (a.disabled && (/账号存在异常行为|已被限制使用|账[号户]访问受限|安全策略限制.{0,32}无法访问|account restricted by upstream/i.test(reason)
+      || (/\b11140\b/.test(reason) && /request illegal|account banned/i.test(reason)))) {
+    return 'account_restricted';
+  }
+  if (/^401 token revoked\b/i.test(reason)) return 'token_revoked';
+  if (/^401 token expired\b/i.test(reason)) return 'token_expired';
+  if (/^12153 session dead\b/i.test(reason)) return 'session_dead';
+  if (/^401 auth rejected\b/i.test(reason)) return 'auth_rejected';
+  return null;
+}
+
 export function isAccountBanned(a?: Account): boolean {
-  const reason = String(a?.disabled_reason || '');
-  if (a?.disabled !== true || /11128|11-128|channel check|渠道校验/i.test(reason)) return false;
-  return /账号存在异常行为|已被限制使用/.test(reason)
-    || (/\b11140\b/.test(reason) && /request illegal|account banned/i.test(reason));
+  return authStatus(a) === 'account_restricted';
+}
+
+function policyRestricted(a?: Account): boolean {
+  return isAccountBanned(a) && !/11140|账号存在异常行为|已被限制使用/.test(a?.disabled_reason || '');
+}
+
+/** 一次认证拒绝可触发临时暂停，不能据此断定凭证已失效。 */
+function authCooling(a?: Account): boolean {
+  return !!a?.cooling && !a.disabled && authStatus(a) === 'auth_rejected';
+}
+
+/** 令牌日期不能证明服务端会话仍有效。停用中的账号也不应展示已作废的余额。 */
+export function sessionInvalid(a: Account): boolean {
+  if (isRealmUnavailable(a) || isAccountAmbiguous(a)) return false;
+  const status = authStatus(a);
+  if (status === 'account_restricted' || (!a.disabled && creditQueryRestricted(a))) return false;
+  return a.needs_relogin === true || (status != null && !authCooling(a));
 }
 
 /** 长期未活动阈值（#523）：只做弱提示，不参与可用性分档、不自动禁用。 */
@@ -298,7 +406,7 @@ const LONG_IDLE_MS = 7 * 24 * 60 * 60 * 1000;
  * 的提示。`needs_relogin` / 禁用 / 冷却 / 未加载等状态已经有更明确的徽章，这里不重复。
  */
 export function isLongIdle(a: Account): boolean {
-  if (a.needs_relogin === true || a.disabled === true || a.manual_disabled === true
+  if (isRealmUnavailable(a) || a.needs_relogin === true || a.disabled === true || a.manual_disabled === true
       || a.cooling === true || a.is_expired === true || a.in_pool === false) {
     return false;
   }
@@ -310,8 +418,7 @@ export function isLongIdle(a: Account): boolean {
 }
 
 export function needsRelogin(a: Account): boolean {
-  const tier = availabilityOf(a);
-  return tier === 'needsRelogin' || (tier === 'disabled' && !isAccountBanned(a));
+  return availabilityOf(a) === 'needsRelogin';
 }
 
 export function disabledReasonText(a: Account): string {
@@ -319,28 +426,62 @@ export function disabledReasonText(a: Account): string {
   return isAccountBanned(a) ? reason.replace(/,?\s*re-login required\.?/gi, '') : reason;
 }
 
-/** 账号状态和积分独立刷新。认证失效后，之前成功查到的余额也必须作废。 */
-export function accountBalance(
-  a: Pick<Account, 'uid' | 'credits' | 'needs_relogin'>,
-  live: Record<string, number>,
-) {
-  return a.needs_relogin ? null : live[a.uid] ?? a.credits;
+/** 单号刷新返回 null 时丢弃旧的实时值，其他账号保持不变。 */
+export function updateLiveCredits(
+  received: Record<string, number | null>,
+  previous: Record<string, number> = {},
+): Record<string, number> {
+  return Object.fromEntries(
+    Object.entries({...previous, ...received}).filter(
+      (entry): entry is [string, number] => typeof entry[1] === 'number' && Number.isFinite(entry[1]),
+    ),
+  );
 }
 
-/** 同一 uid 跨组只算一次；任一组可用时，其余额归入可用部分。 */
-export function partitionCredits(accounts: readonly Account[], live: Record<string, number>) {
-  const unique = new Map<string, Account>();
+/** 一个 uid 可在不同分组使用不同账单，先按来源读取，再按 uid 去重。 */
+export function groupCreditKey(gid: number | null, uid: string) {
+  return `${gid ?? 'default'}:${uid}`;
+}
+
+type CreditAccount = Account & {creditKey?: string; creditRevisionMismatch?: boolean};
+
+// 即使限制状态优先显示、不能通过重登解除，已标为失效的旧会话余额仍须作废。
+function staleBalance(a: Account) {
+  return isAccountAmbiguous(a) || a.needs_relogin === true || sessionInvalid(a) || authCooling(a) || creditQueryRestricted(a)
+    || (isRealmUnavailable(a) && authStatus(a) != null);
+}
+
+/** 认证失效后，之前成功查到的余额也必须作废。 */
+export function accountBalance(a: CreditAccount, live: Record<string, number>) {
+  if (staleBalance(a)) return null;
+  // 版本已关闭时页面早先取得的实时结果不再适用，只保留该账号自身的快照。
+  if (isRealmUnavailable(a) || a.creditRevisionMismatch) return a.credits;
+  const value = live[a.creditKey ?? a.uid];
+  return Number.isFinite(value) ? value : a.credits;
+}
+
+/** 同一 uid 跨组只算一次；优先用可用分组的实时值，再回退到该组的快照。 */
+export function partitionCredits(accounts: readonly CreditAccount[], live: Record<string, number>) {
+  const unique = new Map<string, CreditAccount>();
   const isUsable = (a: Account) => {
     const tier = availabilityOf(a);
     // 临时冷却不使余额失效；保护暂停、禁用等仍由分档优先排除。
     return (tier === 'online' && a.healthy !== false)
-      || (tier === 'cooling' && a.in_pool !== false);
+      || (tier === 'cooling' && a.in_pool !== false && !authCooling(a));
   };
+  function balanceQuality(a: CreditAccount) {
+    if (staleBalance(a)) return 0;
+    if (!isRealmUnavailable(a) && !a.creditRevisionMismatch && Number.isFinite(live[a.creditKey ?? a.uid])) return 2;
+    return Number.isFinite(a.credits) ? 1 : 0;
+  }
   for (const a of accounts) {
-    if (!unique.has(a.uid) || isUsable(a)) unique.set(a.uid, a);
+    const prev = unique.get(a.uid);
+    if (!prev || (isUsable(a) !== isUsable(prev) ? isUsable(a) : balanceQuality(a) > balanceQuality(prev))) {
+      unique.set(a.uid, a);
+    }
   }
   let available = 0, unavailable = 0, known = 0, unknown = 0;
-  const usableAccounts: Account[] = [];
+  const usableAccounts: CreditAccount[] = [];
   for (const a of unique.values()) {
     const usable = isUsable(a);
     if (usable) usableAccounts.push(a);
@@ -355,16 +496,23 @@ export function partitionCredits(accounts: readonly Account[], live: Record<stri
 
 export function availabilityLabelKey(tier: AvailabilityTier, a?: Account): string {
   switch (tier) {
+    case 'realmUnavailable':
+      return 'accounts.badgeRealmUnavailable';
     case 'disabled':
-      return isAccountBanned(a)
-        ? 'accounts.badgeBanned'
-        : 'accounts.badgeDisabled';
+      if (policyRestricted(a)) return 'accounts.badgeRestricted';
+      return isAccountBanned(a) ? 'accounts.badgeBanned' : 'accounts.badgeDisabled';
     case 'disabledByPanel':
       return 'accounts.badgeDisabledByPanel';
     case 'manualDisabled':
       return 'accounts.badgeManualDisabled';
+    case 'creditRestricted':
+      return 'accounts.badgeCreditRestricted';
     case 'needsRelogin':
-      return 'accounts.badgeNeedsRelogin';
+      switch (authStatus(a)) {
+        case 'token_revoked': return 'accounts.badgeRevoked';
+        case 'token_expired': return 'accounts.badgeTokenExpired';
+        default: return 'accounts.badgeNeedsRelogin';
+      }
     case 'riskPaused':
       return a?.refresh_risk?.needs_review ? 'risk.review' : 'risk.paused';
     case 'expired':
@@ -372,6 +520,7 @@ export function availabilityLabelKey(tier: AvailabilityTier, a?: Account): strin
     case 'unknown':
       return 'accounts.badgeUnknown';
     case 'cooling':
+      if (authCooling(a)) return 'accounts.badgeAuthCooling';
       // 降权与限流退避在上游同属 cooling（口径如此），但含义差很多：前者是
       // 「这个号连续失败已达阈值」，后者是「等一会儿就好」。分开说，用户才知道
       // 该干等还是该去查这个号为什么一直失败。传了账号才分得出来。
@@ -388,6 +537,12 @@ export function availabilityLabelKey(tier: AvailabilityTier, a?: Account): strin
 /** 需要解释「为什么是这个状态」时对应的提示键；没有可解释的返回 null。 */
 export function availabilityTitleKey(tier: AvailabilityTier, a?: Account): string | null {
   switch (tier) {
+    case 'realmUnavailable':
+      return 'accounts.realmUnavailableTitle';
+    case 'creditRestricted':
+      return 'accounts.creditRestrictedTitle';
+    case 'cooling':
+      return authCooling(a) ? 'accounts.badgeAuthCoolingTitle' : null;
     case 'unknown':
       return 'accounts.badgeUnknownTitle';
     case 'neverSucceeded':
@@ -397,17 +552,23 @@ export function availabilityTitleKey(tier: AvailabilityTier, a?: Account): strin
     // 两种停用机制的差别（任务停不停）用户看不出来，必须写清——否则他会以为
     // 点了「停用」签到也停了，或者反过来以为积分还在涨。
     case 'disabledByPanel':
-      return 'accounts.badgeDisabledByPanelTitle';
     case 'manualDisabled':
-      return 'accounts.badgeManualDisabledTitle';
+      if (a && isAccountBanned(a)) return availabilityTitleKey('disabled', a);
+      if (a && creditQueryRestricted(a)) return 'accounts.creditRestrictedTitle';
+      if (a && sessionInvalid(a)) return availabilityTitleKey('needsRelogin', a);
+      return tier === 'disabledByPanel' ? 'accounts.badgeDisabledByPanelTitle' : 'accounts.badgeManualDisabledTitle';
     case 'needsRelogin':
-      return 'accounts.badgeNeedsReloginTitle';
+      switch (authStatus(a)) {
+        case 'token_revoked': return 'logs.hintRevoked';
+        case 'token_expired': return 'logs.hintExpired';
+        case 'session_dead':
+        case 'auth_rejected': return 'logs.hintSession';
+        default: return 'accounts.badgeNeedsReloginTitle';
+      }
     case 'riskPaused':
       return 'risk.recovery';
-    // 系统自动禁用（12153 连败 / 11140 被封）必须给出**下一步**：只说「已禁用」
-    // 用户不知道能做什么。点「启用」现在会连同系统禁用位一起解除（面板会调上游
-    // 的 revive 端点）——这一点以前不成立，所以老提示只能写「重新登录」。
     case 'disabled':
+      if (policyRestricted(a)) return 'logs.hintRestricted';
       return isAccountBanned(a) ? 'accounts.bannedHint' : 'accounts.badgeDisabledTitle';
     default:
       return null;
@@ -428,6 +589,8 @@ export function availabilityClass(tier: AvailabilityTier): string {
     case 'unknown':
       return 'text-muted-foreground';
     case 'cooling':
+    case 'realmUnavailable':
+    case 'creditRestricted':
     case 'riskPaused':
       return 'text-amber-600 dark:text-amber-400';
     case 'neverSucceeded':
@@ -466,6 +629,7 @@ export function availabilityClass(tier: AvailabilityTier): string {
 /** 账号 + 它属于哪个分组 */
 export interface GroupedAccount extends Account {
   group: {id: number | null; name: string};
+  creditKey: string;
 }
 
 /** 一个分组的取数结果（成功与失败都在这里；失败时 accounts 为空、error 有值） */
@@ -476,6 +640,8 @@ export interface GroupSlice {
   name: string;
   /** 该组的账号：已合并**该组**的池状态、已打上分组标记 */
   accounts: GroupedAccount[];
+  /** 与默认组同址、使用独立目录时，面板保存的本组开关。 */
+  localSingle?: boolean;
   /** 该组的池状态；没取到为 null */
   upstream: UpstreamStatus | null;
   /** 该组取数失败的原因；成功为 null */
@@ -505,7 +671,7 @@ export function tagGroup(
   name: string,
 ): GroupedAccount[] {
   return mergePoolStatus(accounts as Account[], upstream)
-    .map((a) => ({...a, group: {id: gid, name}}));
+    .map((a) => ({...a, group: {id: gid, name}, creditKey: groupCreditKey(gid, a.uid)}));
 }
 
 /**

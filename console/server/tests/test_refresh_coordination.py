@@ -67,7 +67,7 @@ class CoordinatedRefreshTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(group)
             self.refresh.assert_awaited_once()
             write.assert_called_once()
-        self.clear.assert_called_once_with('sample')
+        self.clear.assert_called_once_with('sample', self.directory)
         self.assertEqual(account['access_token'], 'new-at')
         saved = json.loads(self.path.read_text(encoding='utf-8'))
         self.assertEqual(saved['auth']['refreshToken'], 'new-rt')
@@ -87,7 +87,8 @@ class CoordinatedRefreshTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(uid=uid):
                 self.sent.clear()
                 self.finish.clear()
-                self.write(self.path)
+                # 每个场景使用独立凭证。上一轮已轮换但未落盘的旧 RT 必须保持停用。
+                self.write(self.path, token=f'old-{uid}')
                 pending = asyncio.create_task(self.manual())
                 await asyncio.wait_for(self.sent.wait(), 2)
                 self.write(self.path, uid=uid, token='relogin')
@@ -149,12 +150,14 @@ class CoordinatedRefreshTest(unittest.IsolatedAsyncioTestCase):
         a, b = await asyncio.gather(self.manual(), self.manual())
         self.assertFalse(a['ok'] or b['ok'])
         self.refresh.assert_awaited_once()
-        self.note.assert_called_once_with('sample')
+        expected = credits.session_fingerprint(
+            self.name, renew._account_payload(wb2api.read_account_file(self.name, self.directory), self.directory))
+        self.note.assert_called_once_with('sample', self.directory, session=expected)
         self.clear.assert_not_called()
         self.reply = True, '刷新成功', {'access_token': 'restored-at'}
         self.assertTrue((await self.manual())['ok'])
         self.assertEqual(self.refresh.await_count, 2)
-        self.clear.assert_called_once_with('sample')
+        self.clear.assert_called_once_with('sample', self.directory)
 
     async def test_risk_notification_failure_does_not_discard_rotated_credentials(self):
         self.finish.set()

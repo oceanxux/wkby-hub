@@ -21,11 +21,11 @@ import {
 } from 'recharts';
 import {useHeartbeat} from '@/lib/use-heartbeat';
 import {useAsyncAll} from '@/lib/use-async-data';
-import {collectScopedExpiries} from '@/lib/dashboard-credits';
+import {collectScopedExpiries, upcomingExpiries} from '@/lib/dashboard-credits';
 import {flowSeries, flowAxis, flowTop as niceFlowTop, flowBars as toFlowBars} from '@/lib/credits-flow-chart';
 import {
   getCreditsChartType,
-  getExpiryDailyGroup,
+  watchExpiryDailyGroup,
   groupExpiriesByDay,
   setCreditsChartType,
   type CreditsChartType,
@@ -42,6 +42,8 @@ import {
   expiryBarPercent,
   expiryVisual,
   fmtCompact,
+  fmtCreditDetail,
+  fmtDate,
   fmtDateTime,
   fmtNumber,
   fmtRemain,
@@ -55,10 +57,15 @@ import {
   availabilityClass,
   availabilityOf,
   degradedCount,
+  groupCreditKey,
   interleave,
+  isRealmUnavailable,
   poolTotals,
   partitionCredits,
+  sessionInvalid,
   tagGroup,
+  updateLiveCredits,
+  withCreditStatus,
   type AvailabilityTier,
   type GroupedAccount,
   type GroupSlice,
@@ -67,6 +74,7 @@ import {cn} from '@/lib/utils';
 import {PageHeader} from '@/components/common/layout/PageHeader';
 import {StatCard, type StatTone} from '@/components/common/layout/StatCard';
 import {CreditCountdown} from '@/components/common/accounts/CreditCountdown';
+import {SingleAccountSummary} from '@/components/common/settings/SingleAccountField';
 import {EmptyState} from '@/components/common/layout/EmptyState';
 import {LoadError} from '@/components/common/states/LoadError';
 import {SkeletonBar} from '@/components/common/states/SkeletonBar';
@@ -104,9 +112,6 @@ const EMPTY_FLOW: CreditsFlow = {
   daily: [],
 };
 
-/** `refreshCredits` 的返回体形状（扇出后要逐项相加，类型从 api 上取） */
-type CreditsResponse = Awaited<ReturnType<typeof accountApi.refreshCredits>>;
-
 /**
  * 取回**全部分组**的账号与池状态。
  *
@@ -134,6 +139,7 @@ async function loadPoolSnapshot(): Promise<GroupSlice[]> {
   const settled = await Promise.allSettled(
     targets.map(async (g): Promise<GroupSlice> => {
       const gid = g.id ?? null;
+      const localSingle = g.local_group_pool ? g.local_single_account : undefined;
       // 账号与池状态一起取：两者必须来自**同一个分组**，否则会把别的组的账号
       // 标成在线 / 未加载（见 account-status 的模块注释）。
       const [acc, up] = await Promise.allSettled([
@@ -149,12 +155,13 @@ async function loadPoolSnapshot(): Promise<GroupSlice[]> {
         // ——上游其实是好的，坏的是账号列表这一路。丢掉它会让用户跑去查上游
         // 连接，方向是错的。（实测确认过：丢了之后面板会把「上游正常、账号接口
         // 失败」说成「未获取到上游状态」。）
-        return {gid, name: g.name, accounts: [], upstream, error: acc.reason};
+        return {gid, name: g.name, accounts: [], upstream, localSingle, error: acc.reason};
       }
       return {
         gid,
         name: g.name,
         accounts: tagGroup(acc.value.accounts ?? [], upstream, gid, g.name),
+        localSingle,
         upstream,
         error: null,
       };
@@ -179,30 +186,41 @@ async function loadPoolSnapshot(): Promise<GroupSlice[]> {
  * 与 `loadPoolSnapshot` 同因按分组扇出：`refresh-credits` 是**分组接口**，
  * 后端按该分组的账号目录逐个查腾讯，只调一次就只能刷到默认分组。
  *
- * 积分按 **uid** 归并——uid 是腾讯侧的账号标识，跨分组唯一，不像文件名那样会撞。
+ * 同一 uid 在不同分组可能对应不同账单。余额与到期明细要随分组读取，汇总时再去重。
  *
  * 分组清单在这里再取一次（与上面各取一次）。多一次请求是有意的：两个取数函数
  * 的失败域必须独立（useAsyncAll 逐项独立成败），共用一份清单会让「清单取不到」
  * 同时打掉账号与积分两块，而它们本来可以各自承担。代价是一次本地读库。
  */
-async function loadGroupCredits(): Promise<CreditsResponse> {
+async function loadGroupCredits() {
   const {items} = await upstreamsApi.list();
   const targets = accountGroups(items ?? []);
   const settled = await Promise.allSettled(
     targets.map((g) => accountApi.refreshCredits(false, g.id ?? null)),
   );
-  const ok = settled
-    .filter((r): r is PromiseFulfilledResult<CreditsResponse> => r.status === 'fulfilled')
-    .map((r) => r.value);
-  // 一组都没刷到 → 抛。否则「刷不到」会被当成「这些账号没有积分」。
-  if (targets.length && !ok.length) throw (settled[0] as PromiseRejectedResult).reason;
-  return {
-    total: ok.reduce((sum, r) => sum + (r.total ?? 0), 0),
-    succeeded: ok.reduce((sum, r) => sum + (r.succeeded ?? 0), 0),
-    credits: Object.assign({}, ...ok.map((r) => r.credits)),
-    meta: Object.assign({}, ...ok.map((r) => r.meta)),
-    failed: ok.flatMap((r) => r.failed ?? []),
-  };
+  const credits: Record<string, number> = {};
+  const meta: Record<string, CreditsMeta> = {};
+  let failedGroups = 0;
+  let failedAccounts = 0;
+  for (const [i, result] of settled.entries()) {
+    if (result.status === 'rejected') {
+      if (++failedGroups === targets.length) throw result.reason;
+      continue;
+    }
+    const gid = targets[i].id ?? null;
+    failedAccounts += result.value.failed?.length ?? 0;
+    const balances = updateLiveCredits(result.value.credits);
+    for (const [uid, amount] of Object.entries(balances)) {
+      const key = groupCreditKey(gid, uid);
+      credits[key] = amount;
+    }
+    for (const [uid, detail] of Object.entries(result.value.meta ?? {})) {
+      if (Object.hasOwn(balances, uid) || detail?.auth_status === 'account_restricted') {
+        meta[groupCreditKey(gid, uid)] = detail;
+      }
+    }
+  }
+  return {credits, meta, partialFailure: failedGroups > 0 || failedAccounts > 0};
 }
 
 export default function DashboardPage() {
@@ -312,17 +330,10 @@ export default function DashboardPage() {
   /** 多于一个分组时才需要标注统计范围与归属——单分组时界面保持原样 */
   const multiGroup = slices.length > 1;
 
-  /** 实时积分（按 uid），叠加到 accounts 上；上游 /status 的 credits 可能滞后数小时 */
-  const liveCredits = useMemo(() => {
-    const raw = creditsState.values.credits?.credits;
-    if (!raw) return EMPTY_LIVE_CREDITS;
-    return Object.fromEntries(
-      Object.entries(raw).filter(([, v]) => typeof v === 'number') as [string, number][],
-    );
-  }, [creditsState.values.credits]);
-  /** 各账号的积分套餐到期时间（按 uid），与实时积分同一次查询返回 */
-  const creditsMeta: Record<string, CreditsMeta> =
-    creditsState.values.credits?.meta ?? EMPTY_CREDITS;
+  // 刷新失败时，保留上游快照，但不再把上次请求的余额和到期时间当作实时数据。
+  const currentCredits = 'credits' in creditsState.errors ? null : creditsState.values.credits;
+  const liveCredits = currentCredits?.credits ?? EMPTY_LIVE_CREDITS;
+  const creditsMeta = currentCredits?.meta ?? EMPTY_CREDITS;
   /**
    * 实时积分还在首轮取数（issue #444）。
    *
@@ -343,7 +354,7 @@ export default function DashboardPage() {
 
   /** 有字段没刷新成功。此时至少还有一份数据在，用顶部提示如实说明，不清空内容 */
   const partialFailed = Object.keys(errors).length > 0
-    || Object.keys(creditsState.errors).length > 0;
+    || Object.keys(creditsState.errors).length > 0 || Boolean(currentCredits?.partialFailure);
   /** 已有数据、后台还在刷新（积分那条线单独算，用于 aria-busy） */
   const refreshing = isRefreshing || creditsState.isRefreshing;
 
@@ -359,9 +370,10 @@ export default function DashboardPage() {
   const scopedSlices = useMemo(
     () => slices.map((s) => ({
       ...s,
-      accounts: s.accounts.filter((a) => (a.realm ?? 'cn') === realm),
+      accounts: s.accounts.filter((a) => (a.realm ?? 'cn') === realm)
+        .map((a) => withCreditStatus(a, creditsMeta[a.creditKey])),
     })),
-    [slices, realm],
+    [slices, realm, creditsMeta],
   );
 
   /** 当前版本的全部账号（含分组标记）。所有计数都走这一份 */
@@ -381,12 +393,12 @@ export default function DashboardPage() {
   const {availability, statusBadges} = useMemo(() => {
     const counts: Record<AvailabilityTier, number> = {
       disabled: 0, disabledByPanel: 0, manualDisabled: 0, needsRelogin: 0, riskPaused: 0,
-      expired: 0, unknown: 0, cooling: 0,
+      realmUnavailable: 0, creditRestricted: 0, expired: 0, unknown: 0, cooling: 0,
       neverSucceeded: 0, notLoaded: 0, online: 0,
     };
     const order: AvailabilityTier[] = [
-      'online', 'notLoaded', 'cooling', 'neverSucceeded', 'needsRelogin', 'disabled',
-      'riskPaused', 'expired', 'unknown', 'manualDisabled', 'disabledByPanel',
+      'online', 'realmUnavailable', 'notLoaded', 'cooling', 'neverSucceeded', 'needsRelogin', 'disabled',
+      'creditRestricted', 'riskPaused', 'expired', 'unknown', 'manualDisabled', 'disabledByPanel',
     ];
     const badges = new Map<string, {tier: AvailabilityTier; label: string; title: string | null; count: number}>();
     for (const a of scoped) {
@@ -418,19 +430,21 @@ export default function DashboardPage() {
    *     不需要「处理」，计进去会让卡片一直提示「N 个不可用」而用户其实已经
    *     处理完了（两种机制同属这一类，只是实现不同）。
    */
-  const unusable = availability.notLoaded + availability.disabled
+  const unusable = availability.realmUnavailable + availability.notLoaded + availability.disabled
     + availability.neverSucceeded + availability.cooling
-    + availability.needsRelogin + availability.riskPaused;
+    + availability.needsRelogin + availability.riskPaused + availability.creditRestricted;
 
   // 「需重登」的 JWT 往往还没过期，但账号实际已不可用：不能算进有效账号，
   // 否则卡片会显示「全部正常」而同一页快照标着「需重登」。
-  const valid = scoped.filter(
-    (a) => a.expires_at > 0 && !a.is_expired && !a.needs_relogin,
+  const routable = scoped.filter((a) => !isRealmUnavailable(a));
+  const valid = routable.filter(
+    (a) => a.expires_at > 0 && !a.is_expired && !sessionInvalid(a),
   ).length;
-  const unknownExpiry = scoped.filter((a) => !(a.expires_at > 0) && !a.needs_relogin).length;
+  const unknownExpiry = routable.filter((a) => !(a.expires_at > 0) && !sessionInvalid(a)).length;
   const abnormal = scoped.length - valid - unknownExpiry;
   const validTone = unusable || abnormal ? 'warning' : unknownExpiry || availability.unknown ? 'neutral' : 'success';
-  const expiring = scoped.filter((a) => a.remain_seconds > 0 && a.remain_seconds < 3600).length;
+  const expiring = routable.filter((a) =>
+    !sessionInvalid(a) && a.remain_seconds > 0 && a.remain_seconds < 3600).length;
   // 积分余额合计（仅统计已同步到的账号）
   const creditTotals = useMemo(() => partitionCredits(scoped, liveCredits), [scoped, liveCredits]);
   const creditsLow = creditTotals.usableAccounts.filter((a) => {
@@ -449,12 +463,31 @@ export default function DashboardPage() {
    * 仍会显示国内版更早的那一笔。名单或元数据变了都要重算——切版本时名单变、
    * 刷新时元数据变，两边都可能单独发生。
    */
-  const scopedExpiries = useMemo(
+  const collectedExpiries = useMemo(
     () => collectScopedExpiries(creditTotals.usableAccounts, creditsMeta),
     [creditTotals, creditsMeta],
   );
+  const [expiryTick, setExpiryTick] = useState<{items: typeof collectedExpiries; at: number} | null>(null);
+  const scopedExpiries = useMemo(() => {
+    const now = expiryTick?.items === collectedExpiries ? expiryTick.at : Date.now();
+    return upcomingExpiries(collectedExpiries, now / 1000);
+  }, [collectedExpiries, expiryTick]);
   /** 最近一笔：升序后的第一条。按天归并关着时卡片就显示它。 */
   const nextExpiry = scopedExpiries[0] ?? null;
+  // 只在下一笔到期时重算整张卡片，不让倒计时每秒重绘仪表盘的图表。
+  // 最长一天后重新排程，避免很远的日期溢出浏览器的定时器上限。
+  useEffect(() => {
+    if (!nextExpiry) return;
+    const wait = Math.max(0, nextExpiry.at * 1000 - Date.now());
+    const update = () => setExpiryTick({items: collectedExpiries, at: Date.now()});
+    const resume = () => { if (!document.hidden) update(); };
+    const timer = window.setTimeout(update, Math.min(wait, 86_400_000));
+    document.addEventListener('visibilitychange', resume);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', resume);
+    };
+  }, [collectedExpiries, nextExpiry, expiryTick]);
   // 7 天内的到期算紧急（与倒计时胶囊的琥珀/红分档同一条线）。取渲染时刻即可：
   // 阈值是 7 天，而本页每 30 秒重渲染一次，几秒的偏差不影响分档。
   const expiryUrgent = !!nextExpiry && nextExpiry.at - Date.now() / 1000 < 7 * 86400;
@@ -462,9 +495,7 @@ export default function DashboardPage() {
   /** 「到期积分按天模糊统计」开关（界面偏好，存在浏览器本地）。
    *  首屏后读：直接读会让服务端渲染与客户端不一致（与 realm-context 同理）。 */
   const [dailyGroup, setDailyGroup] = useState(false);
-  useEffect(() => {
-    setDailyGroup(getExpiryDailyGroup());
-  }, []);
+  useEffect(() => watchExpiryDailyGroup(setDailyGroup), []);
 
   /**
    * 卡片上实际要显示的到期条目。
@@ -629,7 +660,7 @@ export default function DashboardPage() {
                 <>
                   <span className="inline-flex flex-wrap items-baseline gap-1.5">
                     <span>{creditTotals.known ? fmtNumber(creditTotals.available) : '—'}</span>
-                    <CreditCountdown expiries={expiryShown} />
+                    <CreditCountdown expiries={scopedExpiries} dailyGroup={dailyGroup} badgeByDay={dailyGroup} />
                   </span>
                   <span className="text-xs font-medium tracking-normal text-muted-foreground">
                     {t('dashboard.unavailableCredits')}: {creditTotals.known ? fmtNumber(creditTotals.unavailable) : '—'}
@@ -653,8 +684,8 @@ export default function DashboardPage() {
                   ? t('dashboard.creditsLow', {count: creditsLow, n: creditsLow})
                   : expiryShown.length
                     ? t(dailyGroup ? 'dashboard.creditsExpiryDaily' : 'dashboard.creditsExpiry', {
-                        time: fmtDateTime(expiryShown[0].at),
-                        amount: fmtNumber(expiryShown[0].amount),
+                        time: dailyGroup ? fmtDate(expiryShown[0].at) : fmtDateTime(expiryShown[0].at),
+                        amount: fmtCreditDetail(expiryShown[0].amount),
                       })
                     : t('dashboard.creditsCovered', {count: creditTotals.known, n: creditTotals.known}),
             creditsPending
@@ -994,7 +1025,8 @@ export default function DashboardPage() {
         {snapshot.length ? (
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
             {snapshot.map((a) => {
-              const vis = a.expires_at > 0 ? expiryVisual(a.remain_seconds) : null;
+              const invalid = sessionInvalid(a);
+              const vis = !invalid && a.expires_at > 0 ? expiryVisual(a.remain_seconds) : null;
               const balance = accountBalance(a, liveCredits);
               // 状态标签用**可用性**分档，而不是 Token 有效期分档：
               // 后者只有「有效期内」这一个概念，会把不在池里/被禁用的账号
@@ -1006,11 +1038,11 @@ export default function DashboardPage() {
               return (
                 // key **必须带分组**：两个分组可以有同名账号文件，只用 a.file
                 // 会让两条撞成一条（见 accountKey 的注释）。
-                <div key={accountKey(a)} className="rounded-2xl bg-background/60 p-3">
-                  <div className="flex items-center justify-between gap-2">
+                <div key={accountKey(a)} className="min-w-0 rounded-2xl bg-background/60 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
                     <span
                       className={
-                        'min-w-0 truncate text-sm font-medium ' +
+                        'min-w-0 flex-[1_1_5rem] truncate text-sm font-medium ' +
                         (tier === 'expired' ? 'text-muted-foreground' : '')
                       }
                     >
@@ -1019,21 +1051,24 @@ export default function DashboardPage() {
                     {/* 多于一个分组时才标归属：交错排列之后，光看昵称分不出
                         这条属于哪个池。单分组时它只是句废话。 */}
                     {multiGroup && (
-                      <span className="shrink-0 text-[11px] text-muted-foreground">
+                      <span className="max-w-[42%] truncate text-xs text-muted-foreground" title={a.group.name}>
                         {a.group.name}
                       </span>
                     )}
                     <span
-                      className={'shrink-0 text-[10px] font-medium ' + availabilityClass(tier)}
+                      className={'max-w-full text-xs font-medium ' + availabilityClass(tier)}
                       title={titleKey ? t(titleKey, {errs: a.err_total ?? 0}) : undefined}
                     >
                       {statusLabel}
                     </span>
                   </div>
+                  {tier === 'realmUnavailable' && (
+                    <p className="mt-1 text-xs text-muted-foreground">{t('accounts.realmUnavailableTitle')}</p>
+                  )}
                   {/* 备注单独一行（#528）：第一行已经挤了昵称 + 分组 + 状态，
                       再塞会把昵称压没；无备注也显式写出来，避免看起来像渲染失败。 */}
                   <div
-                    className="mt-0.5 truncate text-[11px] text-muted-foreground"
+                    className="mt-0.5 truncate text-xs text-muted-foreground"
                     title={a.note || undefined}
                   >
                     ({a.note || t('accounts.noNote')})
@@ -1046,13 +1081,13 @@ export default function DashboardPage() {
                       />
                     )}
                   </div>
-                  <div className="mt-1.5 flex items-center justify-between gap-2">
-                    <span className={cn('text-[11px] tabular-nums', vis?.textClass ?? 'text-muted-foreground')} title={t('accounts.colExpiry')}>
-                      {vis ? fmtRemain(a.remain_seconds) : t('metric.unknown')}
+                  <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2">
+                    <span className={cn('text-xs tabular-nums', vis?.textClass ?? 'text-muted-foreground')} title={t('accounts.colExpiry')}>
+                      {vis ? fmtRemain(a.remain_seconds) : t(invalid ? 'accounts.sessionInvalid' : 'metric.unknown')}
                     </span>
                     <span
                       className={
-                        'text-[11px] font-medium tabular-nums ' +
+                        'text-xs font-medium tabular-nums ' +
                         (typeof balance !== 'number'
                           ? 'text-muted-foreground'
                           : balance <= 0
@@ -1113,14 +1148,16 @@ function UpstreamBlock({
     );
   }
   const pool = poolTotals(up, realm);
+  const editionAccounts = slice.accounts.filter((a) => (a.realm ?? 'cn') === realm);
+  const unavailable = editionAccounts.length > 0 && editionAccounts.every(isRealmUnavailable);
   const rows: [string, string | number][] = [
     // 账号类计数按当前版本（上游 realm_totals）；粘性会话与 Redis
     // 无版本之分，保持全局
-    [t('dashboard.healthyAccounts'), pool.known ? pool.healthy : '—'],
+    [t('dashboard.healthyAccounts'), unavailable ? 0 : pool.known ? pool.healthy : '—'],
     [t('dashboard.cooling'), pool.known ? pool.cooling : '—'],
     [t('dashboard.degraded'), pool.known ? degradedCount(slice, realm) : '—'],
     [t('dashboard.disabled'), pool.known ? pool.disabled : '—'],
-    [t('dashboard.stickySessions'), up.sticky_sessions ?? 0],
+    [t('dashboard.stickySessions'), up.connected ? up.sticky_sessions ?? 0 : '—'],
     [t('dashboard.redisMode'), up.redis_mode ?? '—'],
   ];
   return (
@@ -1139,6 +1176,7 @@ function UpstreamBlock({
           </Badge>
         )}
       </div>
+      {!unavailable && <SingleAccountSummary upstream={up} realm={realm} expected={slice.localSingle} />}
       {rows.map(([k, v]) => (
         <div key={k} className="flex items-center justify-between text-xs">
           <span className="text-muted-foreground">{k}</span>
@@ -1146,11 +1184,11 @@ function UpstreamBlock({
         </div>
       ))}
       {pool.globalOnly && !up.error && (
-        <p className="text-[11px] text-muted-foreground">
+        <p className="text-xs text-muted-foreground">
           {t('dashboard.globalTotalsNote')}
         </p>
       )}
-      {up.error && <p className="text-[11px] text-red-500">{up.error}</p>}
+      {up.error && <p className="text-xs break-words text-destructive">{up.error}</p>}
     </>
   );
 }

@@ -19,6 +19,7 @@ import (
 
 	"workbuddy2api/internal/auth"
 	"workbuddy2api/internal/logfmt"
+	"workbuddy2api/internal/pool"
 	"workbuddy2api/internal/upstream"
 )
 
@@ -40,6 +41,7 @@ const (
 )
 
 type videoTaskOwner struct {
+	scope   pool.ReplyScope
 	UID     string
 	Realm   string
 	Model   string
@@ -77,13 +79,16 @@ func newVideoTaskStore() *videoTaskStore {
 	return &videoTaskStore{m: map[string]*videoTaskOwner{}, flights: map[string]*videoFlight{}}
 }
 
-func (s *videoTaskStore) put(id, uid, realm, model string) {
+func (s *videoTaskStore) put(id, uid, realm, model string, scope ...pool.ReplyScope) {
 	if s == nil || id == "" {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.m[id] = &videoTaskOwner{UID: uid, Realm: realm, Model: model, Created: time.Now()}
+	if len(scope) > 0 {
+		s.m[id].scope = scope[0]
+	}
 	s.gcLocked()
 }
 
@@ -101,7 +106,7 @@ func (s *videoTaskStore) get(id string) (videoTaskOwner, bool) {
 }
 
 // adopt 只补台账缺失。已完成任务按“重启前大概已记账”处理，避免重复计费。
-func (s *videoTaskStore) adopt(id, uid, realm, model string, charged bool) {
+func (s *videoTaskStore) adopt(id, uid, realm, model string, charged bool, scope ...pool.ReplyScope) {
 	if s == nil || id == "" || uid == "" {
 		return
 	}
@@ -111,6 +116,9 @@ func (s *videoTaskStore) adopt(id, uid, realm, model string, charged bool) {
 		return
 	}
 	s.m[id] = &videoTaskOwner{UID: uid, Realm: realm, Model: model, Created: time.Now(), Charged: charged}
+	if len(scope) > 0 {
+		s.m[id].scope = scope[0]
+	}
 	s.gcLocked()
 }
 
@@ -202,7 +210,9 @@ func (s *videoTaskStore) noteLimited(id string, d time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if o, ok := s.m[id]; ok {
-		o.LimitedUntil = time.Now().Add(d)
+		if until := time.Now().Add(d); until.After(o.LimitedUntil) {
+			o.LimitedUntil = until
+		}
 	}
 }
 
@@ -424,7 +434,9 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 		}
 		tried[a.UID] = true
 		var data []byte
+		var origin dispatchIdentity
 		if !guard.submit(r.Context(), h, a, false, bare, func() {
+			origin = captureIdentity(a)
 			st.uid, st.nick, st.line = a.UID, a.Nickname, a.ProxyName
 
 			data, err = h.cfg.Upstream.VideoGenerationsContext(r.Context(), a, json.RawMessage(out))
@@ -439,18 +451,13 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 			lastErr = err
 			var ue *upstream.Error
 			if errors.As(err, &ue) {
-				if h.mediaRequestRejected(a.UID, bare, ue) {
-					status := ue.Status
-					if status < 400 {
-						status = http.StatusBadRequest
-					}
+				if status := h.rejectMediaRequest(w, a, bare, ue, origin); status != 0 {
 					st.status = status
-					writeOpenAIError(w, status, "upstream_error", ue.Msg)
 					return
 				}
 			}
 			log.Printf("videos %s model=%s attempt=%d: %v", logfmt.Label(a.UID, a.Nickname), bare, attempt+1, err)
-			if single || h.cfg.Pool.SingleAccountEnabled() {
+			if single || h.cfg.Pool.SingleAccountEnabled() || (ue != nil && ue.Status >= 200 && ue.Status < 300) {
 				break
 			}
 			continue
@@ -458,17 +465,14 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 
 		taskID, taskStatus := upstream.ParseVideoSubmit(data)
 		if taskID == "" {
-			lastErr = fmt.Errorf("上游提交回执缺少任务 id：%s", clipText(string(data), 200))
+			lastErr = errors.New("上游提交回执缺少任务 id")
 			log.Printf("videos %s model=%s: %v", logfmt.Label(a.UID, a.Nickname), bare, lastErr)
-			if single || h.cfg.Pool.SingleAccountEnabled() {
-				break
-			}
-			continue
+			break // 任务可能已经提交，不能重复扣费。
 		}
-		h.cfg.Pool.NoteSuccess(a.UID)
+		h.cfg.Pool.NoteSuccessFor(a, origin.current)
 		st.status = http.StatusOK
 		st.task = taskID
-		h.videoLedger.put(taskID, a.UID, realm, bare)
+		h.videoLedger.put(taskID, a.UID, realm, bare, origin.scope)
 		seed := videoTaskStateFromSubmit(taskStatus)
 		if seed.Status == "" {
 			seed.Status = "queued"
@@ -505,39 +509,25 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if h.videoLedger.claimCharge(taskID) {
-			h.recordVideoUsage(st, realm, a.UID, bare, taskID, final)
+			h.recordVideoUsage(st, realm, a.UID, bare, taskID, final, origin.scope)
 		}
 		st.status = http.StatusOK
 		writeJSON(w, http.StatusOK, videoTaskPayload(taskID, final, model, h.videoLedger))
 		return
 	}
 
-	status, code := http.StatusBadGateway, "upstream_error"
-	var ue *upstream.Error
+	if guard.reportPreflightFailure(w, st) {
+		return
+	}
 	if guard.denied > 0 && lastErr == nil {
 		st.status = http.StatusServiceUnavailable
 		st.reserveDenied = true
 		reserveUnavailable(w)
 		return
 	}
-	switch {
-	case len(tried) == 0 || lastErr == nil:
-		h.singleRetryAfter(w, realm, bare)
-		status, code = http.StatusServiceUnavailable, "no_account"
-		if lastErr == nil {
-			lastErr = fmt.Errorf("没有可用的 %s 账号（视频只在 %s 域出片）", realm, realm)
-		}
-	case errors.As(lastErr, &ue) && ue.Status >= 400:
-		status = ue.Status
+	if st.status != 499 {
+		st.status = h.writeMediaFailure(w, realm, bare, lastErr)
 	}
-	if st.status == 0 {
-		st.status = status
-	}
-	log.Printf("videos model=%s realm=%s: 提交全部失败（%d 个账号）：%v", bare, realm, len(tried), lastErr)
-	if single {
-		h.singleRetryAfter(w, realm, bare)
-	}
-	writeOpenAIError(w, status, code, lastErr.Error())
 }
 
 func videoRequest(raw []byte) (map[string]any, error) {
@@ -687,13 +677,7 @@ func (h *Handler) awaitVideo(ctx context.Context, a *auth.Auth, taskID string, w
 	for {
 		state, _, _, err := h.videoLedger.pollSharedContext(ctx, taskID, func() (upstream.VideoTaskState, string, string, error) {
 			h.videoLedger.markQuery(taskID)
-			data, err := h.cfg.Upstream.VideoTaskContext(ctx, a, taskID)
-			if err != nil {
-				return upstream.VideoTaskState{}, a.UID, a.Nickname, err
-			}
-			st := upstream.ParseVideoTask(data)
-			st.ID = taskID
-			return st, a.UID, a.Nickname, nil
+			return h.queryVideoTask(ctx, taskID, a)
 		})
 		if err != nil {
 			return last, err
@@ -844,9 +828,44 @@ func writeVideoNotFound(w http.ResponseWriter, taskID, hint string) {
 	writeOpenAIErrorHint(w, http.StatusNotFound, "task_not_found", "查不到任务 "+taskID, hint)
 }
 
+func writeVideoTaskRefusal(w http.ResponseWriter, st *chatStat, ue *upstream.Error) bool {
+	switch {
+	case upstream.StopAuthDispatch(ue.Kind):
+		st.status = http.StatusServiceUnavailable
+		writeAuthFailure(w, ue)
+	case ue.Kind == upstream.ErrHardCredit:
+		st.status = http.StatusServiceUnavailable
+		writeOpenAIErrorReason(w, st.status, "no_account", "The upstream account has insufficient credits.", "", "credit_exhausted")
+	default:
+		return false
+	}
+	return true
+}
+
+// 只由合并后的实际查询写入一次状态。多个同步等待者不重复累计失败。
 func (h *Handler) queryVideoTask(ctx context.Context, taskID string, a *auth.Auth) (upstream.VideoTaskState, string, string, error) {
+	p := h.cfg.Pool
+	if st, ok := p.Status(a.UID); !ok || st.Disabled || st.ManualDisabled || !p.CanDispatch(a, "") {
+		return upstream.VideoTaskState{}, a.UID, a.Nickname, errProbeUnavailable
+	}
+	if p.SingleAccountEnabled() {
+		release := p.Lease(a)
+		if release == nil {
+			return upstream.VideoTaskState{}, a.UID, a.Nickname, errProbeUnavailable
+		}
+		defer release()
+	}
+	origin := captureIdentity(a)
 	data, err := h.cfg.Upstream.VideoTaskContext(ctx, a, taskID)
 	if err != nil {
+		var ue *upstream.Error
+		if errors.As(err, &ue) {
+			if upstream.IsAuthFailure(ue.Kind) {
+				h.noteAuthFailure(a, ue.Kind, false, origin)
+			} else if isTaskRateLimit(ue) {
+				h.videoLedger.noteLimited(taskID, max(videoRateLimitBackoff, ue.RetryAfter))
+			}
+		}
 		return upstream.VideoTaskState{}, a.UID, a.Nickname, err
 	}
 	state := upstream.ParseVideoTask(data)
@@ -897,11 +916,15 @@ func (h *Handler) pollVideoTask(w http.ResponseWriter, r *http.Request, taskID s
 	if realm == "" {
 		realm = "cn"
 	}
+	acct := h.cfg.Pool.AuthByUID(owner.UID)
+	if acct == nil || (owner.scope != (pool.ReplyScope{}) && !owner.scope.Matches(acct)) {
+		st.status = http.StatusNotFound
+		writeVideoNotFound(w, taskID, videoNotFoundHint)
+		return
+	}
 	if cached, _, ok := h.videoLedger.cachedState(taskID); ok && cached.Done() {
-		st.uid, st.nick, st.model, st.task = owner.UID, "", owner.Model, taskID
-		if a := h.cfg.Pool.AuthByUID(owner.UID); a != nil {
-			st.nick, st.line = a.Nickname, a.ProxyName
-		}
+		st.uid, st.model, st.task = owner.UID, owner.Model, taskID
+		st.nick, st.line = acct.Nickname, acct.ProxyName
 		st.noMetricCredit = true
 		reply(st, cached, requestedModel(owner.Model, realm))
 		return
@@ -909,21 +932,20 @@ func (h *Handler) pollVideoTask(w http.ResponseWriter, r *http.Request, taskID s
 	if h.videoLedger.pollWait(taskID) > 0 {
 		if cached, _, ok := h.videoLedger.cachedState(taskID); ok {
 			st.uid, st.model, st.task = owner.UID, owner.Model, taskID
-			if a := h.cfg.Pool.AuthByUID(owner.UID); a != nil {
-				st.nick, st.line = a.Nickname, a.ProxyName
-			}
+			st.nick, st.line = acct.Nickname, acct.ProxyName
 			st.noMetricCredit = true
 			reply(st, cached, requestedModel(owner.Model, realm))
 			return
 		}
+		if wait := time.Until(owner.LimitedUntil); wait > 0 {
+			st.status = http.StatusTooManyRequests
+			setRetryAfter(w, wait)
+			writeOpenAIError(w, st.status, "rate_limit_exceeded", "Please wait before polling this task again.")
+			return
+		}
 	}
 
-	acct := h.cfg.Pool.AuthByUID(owner.UID)
-	if acct == nil {
-		st.status = http.StatusNotFound
-		writeVideoNotFound(w, taskID, videoNotFoundHint)
-		return
-	}
+	scope := pool.ScopeOf(acct)
 	state, uid, nick, err := h.videoLedger.pollSharedContext(r.Context(), taskID, func() (upstream.VideoTaskState, string, string, error) {
 		h.videoLedger.markQuery(taskID)
 		return h.queryVideoTask(r.Context(), taskID, acct)
@@ -934,7 +956,7 @@ func (h *Handler) pollVideoTask(w http.ResponseWriter, r *http.Request, taskID s
 		h.videoLedger.noteState(taskID, state)
 		charged := false
 		if state.Succeeded() && h.videoLedger.claimCharge(taskID) {
-			h.recordVideoUsage(st, realm, uid, owner.Model, taskID, state)
+			h.recordVideoUsage(st, realm, uid, owner.Model, taskID, state, scope)
 			charged = true
 		}
 		st.noMetricCredit = !charged
@@ -947,9 +969,18 @@ func (h *Handler) pollVideoTask(w http.ResponseWriter, r *http.Request, taskID s
 	}
 
 	var ue *upstream.Error
-	if errors.As(err, &ue) && ue.Status == http.StatusTooManyRequests {
+	if errors.Is(err, errProbeUnavailable) {
+		st.status = http.StatusServiceUnavailable
+		writeOpenAIError(w, st.status, "no_account", "The account that submitted this task is unavailable.")
+		return
+	}
+	if errors.As(err, &ue) && writeVideoTaskRefusal(w, st, ue) {
 		st.uid, st.nick, st.task = uid, nick, taskID
-		h.videoLedger.noteLimited(taskID, videoRateLimitBackoff)
+		return
+	}
+	if isTaskRateLimit(ue) {
+		st.uid, st.nick, st.task = uid, nick, taskID
+		setRetryAfter(w, max(videoRateLimitBackoff, ue.RetryAfter))
 		if cached, _, ok := h.videoLedger.cachedState(taskID); ok {
 			st.model = owner.Model
 			st.noMetricCredit = true
@@ -971,7 +1002,7 @@ func (h *Handler) pollVideoTask(w http.ResponseWriter, r *http.Request, taskID s
 	writeOpenAIErrorHint(w, status, code, "查不到任务 "+taskID, videoNotFoundHint)
 }
 
-func (h *Handler) recordVideoUsage(st *chatStat, realm, uid, bare, taskID string, state upstream.VideoTaskState) {
+func (h *Handler) recordVideoUsage(st *chatStat, realm, uid, bare, taskID string, state upstream.VideoTaskState, scope pool.ReplyScope) {
 	if bare == "" {
 		// 重启后探测收养的任务无法从 task id 反推模型；仍必须记录实扣，
 		// 用明确的未知模型桶而不是丢弃这笔账。
@@ -986,7 +1017,7 @@ func (h *Handler) recordVideoUsage(st *chatStat, realm, uid, bare, taskID string
 	}
 	if state.Credit > 0 {
 		st.credit, st.hasCredit = state.Credit, true
-		h.cfg.Pool.NoteMediaCost(uid, bare, state.Credit, int(state.Tokens))
+		h.cfg.Pool.NoteMediaCost(uid, bare, state.Credit, int(state.Tokens), scope)
 	}
 	log.Printf("videos %s model=%s: 出片 task=%s %ds credit=%.2f realm=%s",
 		logfmt.Label(uid, st.nick), bare, taskID, state.Duration, state.Credit, realm)

@@ -64,8 +64,10 @@ func TestHeadKeepaliveQuietWhenFast(t *testing.T) {
 func TestHeadKeepaliveStopsAtFirstErrorFrame(t *testing.T) {
 	rec := httptest.NewRecorder()
 	r := &delayedReader{r: strings.NewReader(`data: {"error":{"message":"busy","code":"x"}}` + "\n\ndata: [DONE]\n\n"), delay: 40 * time.Millisecond}
-	if err := StreamHint(rec, r, nil, WithHeadKeepalive(10*time.Millisecond)); err != nil {
-		t.Fatalf("StreamHint: %v", err)
+	err := StreamHint(rec, r, nil, WithHeadKeepalive(10*time.Millisecond))
+	var ue *Error
+	if !errors.As(err, &ue) {
+		t.Fatalf("StreamHint err = %v, want *Error", err)
 	}
 	body := rec.Body.String()
 	if strings.Count(body[:strings.Index(body, "data: ")], ": keepalive\n\n") < 1 {

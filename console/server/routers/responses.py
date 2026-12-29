@@ -41,11 +41,12 @@ import logging
 import time
 import uuid
 
+import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, keysvc, upstreamsvc
-from ..services import grouppool, imagebudget, tap as tap_svc, upstreamtimeout
+from ..services import grouppool, imagebudget, streamdecode, tap as tap_svc, upstreamtimeout
 from . import gateway
 
 logger = logging.getLogger('workbuddy.responses')
@@ -64,6 +65,10 @@ class ToolSearchArgumentsError(ValueError):
 
 class CustomToolArgumentsError(ValueError):
     """Custom/freeform tool output cannot be executed through a function wrapper."""
+
+
+class _InvalidToolChoice(ValueError):
+    """A tool restriction could not be preserved on the Chat request."""
 
 
 def _tool_inner(tool: dict) -> dict:
@@ -292,7 +297,7 @@ def _failed(message: str, status: int, err_type: str = 'api_error',
 
 def _http_error_response(failure: gateway._UpstreamFailure) -> JSONResponse:
     """开流前收到 HTTP 错误，保留模型缺失语义、上游建议和重试时间。"""
-    if failure.missing_model or failure.credit_reserved:
+    if failure.missing_model or failure.pool_error:
         return failure.openai_response()
     response = _failed(_upstream_error_text(failure.body, fallback=failure.text[:500]),
                        failure.status, hint=gateway._error_hint(failure.body))
@@ -494,22 +499,74 @@ def _convert_tools(tools: object, bridge: _ToolBridge | None = None) -> list[dic
 
 
 def _convert_tool_choice(choice: object, bridge: _ToolBridge | None = None) -> object:
-    if isinstance(choice, str):
-        return choice
-    if isinstance(choice, dict):
-        if choice.get('type') == 'tool_search' and bridge and bridge.search_name:
-            return {'type': 'function', 'function': {'name': bridge.search_name}}
-        if choice.get('type') == 'allowed_tools' and isinstance(choice.get('tools'), list):
-            return choice.get('mode') if choice.get('mode') in ('auto', 'required', 'none') else 'auto'
-        name = choice.get('name')
-        if not name and isinstance(choice.get('function'), dict):
-            name = choice['function'].get('name')
-        if not name and isinstance(choice.get('custom'), dict):
-            name = choice['custom'].get('name')
-        if name:
-            mapped = bridge.outbound_name(name, choice.get('namespace')) if bridge else str(name)
-            return {'type': 'function', 'function': {'name': mapped}}
-    return None
+    if choice is None:
+        return None
+    if isinstance(choice, str) and choice.strip():
+        return choice.strip()
+    if not isinstance(choice, dict):
+        raise _InvalidToolChoice('无效的 tool_choice')
+    kind = choice.get('type')
+    if kind in ('auto', 'none', 'required', 'any'):
+        return 'required' if kind == 'any' else kind
+    if kind == 'tool_search' and bridge and bridge.search_name:
+        return {'type': 'function', 'function': {'name': bridge.search_name}}
+    if kind not in ('function', 'custom', 'tool', None):
+        raise _InvalidToolChoice('不支持的 tool_choice 类型')
+    name = choice.get('name')
+    for key in ('function', 'custom'):
+        if key in choice:
+            spec = choice[key]
+            inner = spec.get('name') if isinstance(spec, dict) else None
+            if not inner or (name is not None and name != inner):
+                raise _InvalidToolChoice('tool_choice 工具名称冲突或缺失')
+            name = inner
+    if not isinstance(name, str) or not name.strip():
+        raise _InvalidToolChoice('tool_choice 缺少有效的工具名称')
+    namespace = choice.get('namespace')
+    mapped = bridge.outbound_name(name, namespace) if bridge else name
+    if namespace not in (None, '') and (not isinstance(namespace, str)
+                                       or not bridge or bridge.restore(mapped)[2] != namespace):
+        # 历史消息可回退到同名工具，但显式指定目录时不能选到其他命名空间。
+        raise _InvalidToolChoice('tool_choice 指定的命名空间与工具不匹配')
+    if mapped.strip().lower() in ('auto', 'none', 'required'):
+        raise _InvalidToolChoice('tool_choice 工具名称与选择模式冲突')
+    return {'type': 'function', 'function': {'name': mapped}}
+
+
+def _response_tool_options(body: dict, bridge: _ToolBridge) -> tuple[list[dict] | None, object]:
+    choice = body.get('tool_choice')
+    tools = _convert_tools(body.get('tools'), bridge)
+    if isinstance(choice, dict) and type(choice.get('disable_parallel_tool_use', False)) is not bool:
+        raise _InvalidToolChoice('disable_parallel_tool_use 必须是布尔值')
+    if not isinstance(choice, dict) or choice.get('type') != 'allowed_tools':
+        converted = _convert_tool_choice(choice, bridge)
+        bridge.authorize_search(choice if isinstance(converted, dict) else converted)
+        return tools, converted
+    if 'allowed_tools' in choice and ('mode' in choice or 'tools' in choice):
+        raise _InvalidToolChoice('allowed_tools 请只提供一套限制')
+    spec = choice.get('allowed_tools', choice)
+    if not isinstance(spec, dict):
+        raise _InvalidToolChoice('allowed_tools 必须是对象')
+    mode = spec.get('mode', 'auto')
+    if mode == 'none':
+        bridge.authorize_search('none')
+        return None, 'none'
+    if mode not in ('auto', 'required'):
+        raise _InvalidToolChoice('无效的 allowed_tools.mode')
+    items = spec.get('tools')
+    if not isinstance(items, list) or not items:
+        raise _InvalidToolChoice('allowed_tools 必须列出本次可用的工具')
+    allowed = set()
+    for item in items:
+        converted = _convert_tool_choice(item, bridge)
+        if not isinstance(converted, dict):
+            raise _InvalidToolChoice('allowed_tools 需要具体的工具名称')
+        allowed.add(converted['function']['name'])
+    tools = [t for t in tools or [] if t['function']['name'] in allowed]
+    if len(tools) != len(allowed):
+        raise _InvalidToolChoice('allowed_tools 引用了未声明的工具')
+    bridge.authorize_search({'type': 'allowed_tools', 'tools': items})
+    return tools, mode
 
 
 def _structured_output_instruction(body: dict) -> str:
@@ -562,7 +619,7 @@ def to_chat_request(body: dict, custom_tool_names: set[str] | None = None,
                     bridge: _ToolBridge | None = None) -> dict:
     """Responses 请求体 → Chat Completions 请求体。"""
     bridge = bridge or _ToolBridge(body.get('tools'), body.get('input'))
-    bridge.authorize_search(body.get('tool_choice'))
+    tools, choice = _response_tool_options(body, bridge)
     custom_tool_names = custom_tool_names if custom_tool_names is not None else bridge.custom_names
     # `stream` 必须**转告上游**：上游靠这个字段决定是回 SSE 还是回一次性 JSON。
     # 漏掉它会得到一个"看起来很成功"的结果——网关按流式解析，上游却回了 JSON，
@@ -898,19 +955,8 @@ def to_chat_request(body: dict, custom_tool_names: set[str] | None = None,
         if body.get(key) is not None:
             out[key] = body[key]
 
-    tools = _convert_tools(body.get('tools'), bridge)
-    raw_choice = body.get('tool_choice')
-    if isinstance(raw_choice, dict) and raw_choice.get('type') == 'allowed_tools':
-        allowed = {
-            converted['function']['name']
-            for t in raw_choice.get('tools', [])
-            if isinstance((converted := _convert_tool_choice(t, bridge)), dict)
-            and isinstance(converted.get('function'), dict)
-        }
-        tools = [t for t in tools or [] if t['function']['name'] in allowed]
     if tools:
         out['tools'] = tools
-    choice = _convert_tool_choice(body.get('tool_choice'), bridge)
     if choice is not None:
         out['tool_choice'] = choice
 
@@ -925,6 +971,9 @@ def to_chat_request(body: dict, custom_tool_names: set[str] | None = None,
     # 客户端按「只该有一个」解析，多出来的那个会被丢掉或直接报参数错。
     if isinstance(body.get('parallel_tool_calls'), bool):
         out['parallel_tool_calls'] = body['parallel_tool_calls']
+    raw_choice = body.get('tool_choice')
+    if isinstance(raw_choice, dict) and raw_choice.get('disable_parallel_tool_use') is True:
+        out['parallel_tool_calls'] = False
 
     reasoning = body.get('reasoning')
     if isinstance(reasoning, dict) and isinstance(reasoning.get('effort'), str):
@@ -1301,6 +1350,7 @@ class _StreamTranslator:
         self.custom_tool_names = custom_tool_names or set()
         self.bridge = bridge or _ToolBridge([])
         self.failed = False
+        self.failure: dict | None = None
         self.buffer_tool_events = bool(self.custom_tool_names or self.bridge.search_names)
         self.tool_error: ToolSearchArgumentsError | None = None
 
@@ -1688,6 +1738,11 @@ class _StreamTranslator:
                 out += self._close_tools()
         except (CustomToolArgumentsError, ToolSearchArgumentsError) as exc:
             self.failed = True
+            self.failure = {
+                'code': 'invalid_tool_search_arguments' if isinstance(exc, ToolSearchArgumentsError)
+                else 'invalid_custom_tool_arguments',
+                'message': str(exc),
+            }
             out.append(_event('response.failed', {
                 'type': 'response.failed',
                 'response': {
@@ -1697,10 +1752,7 @@ class _StreamTranslator:
                     'status': 'failed',
                     'model': self.model,
                     'output': self.items,
-                    'error': {
-                        'code': 'invalid_tool_search_arguments' if isinstance(exc, ToolSearchArgumentsError) else 'invalid_custom_tool_arguments',
-                        'message': str(exc),
-                    },
+                    'error': self.failure,
                     'usage': _usage_object(self.usage),
                     **_response_echo(self.request),
                 },
@@ -1775,6 +1827,8 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
     except Exception as exc:  # noqa: BLE001
         gateway._record(key, ip, model, mapped or '', 400, 0, 0, 0, ua, str(exc), False,
                         account_expected=False, protocol='responses')
+        if isinstance(exc, _InvalidToolChoice):
+            return _failed(str(exc), 400, 'invalid_request_error', 'invalid_tool_choice')
         return _failed(f'请求转换失败：{exc}', 400)
 
     if not payload.get('messages'):
@@ -1804,6 +1858,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                         account_expected=False, protocol='responses')
         return _failed(exc.public_message, 503, 'api_error', 'upstream_unavailable')
     url = f'{upstream["base_url"]}/v1/chat/completions'
+    backfill = gateway._uses_default_account_log(upstream)
     # 转发头只构造一次：既给 httpx，也给抓包（双视角的一半）
     up_headers = gateway._upstream_headers(upstream)
     # 关联键：让上游的出站转储能精确对回这一轮（见 gateway 同名注释）
@@ -1828,7 +1883,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
             except Exception:  # noqa: BLE001
                 data = None
             failure = gateway._http_failure(resp, data)
-            if failure and failure.credit_reserved:
+            if failure and failure.body is not data:
                 data, usage = failure.body, {}
             status_code = failure.status if failure else resp.status_code
             error = failure.text[:500] if failure else None
@@ -1838,7 +1893,8 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 key, ip, model, mapped or '', status_code,
                 _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
                 latency, ua, error, False,
-                usage=usage, effort=effort, protocol='responses', **gateway._account_fields(resp, failure),
+                usage=usage, effort=effort, protocol='responses',
+                **gateway._account_fields(resp, failure, backfill=backfill),
             )
             # 客户端视角：Responses 客户端实际收到的报文（翻译后的形态）。
             client_doc = None
@@ -1888,7 +1944,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
             diagnostic = gateway._upstream_diagnostic(exc, upstream)
             latency = int((time.time() - started) * 1000)
             gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, False,
-                            account_expected=gateway._account_expected_after_error(exc), protocol='responses')
+                            account_expected=backfill and gateway._account_expected_after_error(exc), protocol='responses')
             tap_svc.capture(
                 body=client_body, headers=request.headers.items(), key=key, ua=ua,
                 path='/v1/responses', protocol='responses', status=502,
@@ -1908,7 +1964,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         await client.aclose()
         latency = int((time.time() - started) * 1000)
         gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, True,
-                        account_expected=gateway._account_expected_after_error(exc), protocol='responses')
+                        account_expected=backfill and gateway._account_expected_after_error(exc), protocol='responses')
         return _failed(gateway._UPSTREAM_UNAVAILABLE, 502)
 
 
@@ -1920,10 +1976,10 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         latency = int((time.time() - started) * 1000)
         gateway._record(key, ip, model, mapped or '', failure.status, 0, 0, latency, ua,
                         failure.text[:500], True, effort=effort, protocol='responses',
-                        **gateway._account_fields(resp, failure))
+                        **gateway._account_fields(resp, failure, backfill=backfill))
         return _http_error_response(failure)
 
-    account_fields = gateway._account_fields(resp)
+    account_fields = gateway._account_fields(resp, backfill=backfill)
     # 抓包用的原始流缓冲（`pending` 会被逐行消费，拼不出完整响应，同 gateway）
     raw_stream = tap_svc.RawStream()
     # 回给客户端的那条流（Responses 事件）。`raw_stream` 是上游 OpenAI 形态，
@@ -1936,6 +1992,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
             model, resp_id, custom_tool_names=custom_tool_names, bridge=bridge,
             defer_finish=True, request=body)
         error_text: str | None = None
+        stream_error = None
         first_token_ms: int | None = None
         # 首帧延迟：第一个**带负载的 `data:` 帧**到达时刻（不区分 role/推理/正文）。
         # 与首字分开记，口径见 `gateway._has_data_frame` / `gateway._record`。
@@ -1950,11 +2007,10 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         last_activity_at = time.monotonic()
 
         try:
-            async for chunk in resp.aiter_bytes():
+            async for piece in streamdecode.translated_chunks(resp):
                 if await request.is_disconnected():
                     error_text = gateway.CLIENT_DISCONNECTED
                     break
-                piece = chunk.decode('utf-8', errors='ignore')
                 raw_stream.feed(piece)
                 # 首帧打点：只记一次；与 last_activity_at 是两个独立变量，
                 # 不存在互相覆盖（一个记首次到达，一个记最近活跃）。
@@ -1993,8 +2049,9 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                         continue
 
                     # 上游可能**中途**回 error 帧（形如 {"error":{...}}，无 choices）
-                    err_obj = obj.get('error')
-                    if isinstance(err_obj, dict) and not obj.get('choices'):
+                    err_obj = gateway._stream_event_error(obj)
+                    if err_obj:
+                        stream_error = err_obj
                         msg = err_obj.get('message')
                         error_text = str(msg if msg else err_obj)[:500]
                         # 带上上游的 gateway_hint（可执行建议）。收尾时以
@@ -2027,7 +2084,8 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                         'status': 'failed',
                         'model': model,
                         'output': translator.items,
-                        'error': {'code': 'upstream_error', 'message': error_text},
+                        'error': {'code': stream_error['code'] if stream_error else 'upstream_error',
+                                  'message': error_text},
                     },
                 })
                 client_stream.feed(failed_event.decode('utf-8', 'ignore'))
@@ -2036,6 +2094,9 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 for event in translator.finish(None, force=True):
                     client_stream.feed(event.decode('utf-8', 'ignore'))
                     yield event
+        except (httpx.HTTPError, OSError):
+            error_text = '上游响应读取失败'
+            raise
         except (asyncio.CancelledError, GeneratorExit):
             # 客户端断开：Starlette 取消响应任务（CancelledError），或流被提前
             # aclose（GeneratorExit）。都不是上游故障，而是客户端先走了。
@@ -2058,8 +2119,11 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 # Hermes 的消耗完全看不见）。当时 credit 却已经从同一个 usage 取了，
                 # 属于「值拿到了却没用上」——与本文件其它几处修过的同类问题一样。
                 usage = translator.usage if isinstance(translator.usage, dict) else {}
+                log_status, error_text = gateway._stream_log_result(
+                    resp.status_code, error_text, stream_error or translator.failure,
+                    getattr(resp, 'wb_stream_error', ''))
                 gateway._record(
-                    key, ip, model, mapped or '', 200,
+                    key, ip, model, mapped or '', log_status,
                     _as_int(usage.get('prompt_tokens')),
                     _as_int(usage.get('completion_tokens')),
                     latency, ua, error_text, True,
@@ -2068,7 +2132,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 )
                 tap_svc.capture(
                     body=client_body, headers=request.headers.items(), key=key, ua=ua,
-                    path='/v1/responses', protocol='responses', status=200,
+                    path='/v1/responses', protocol='responses', status=log_status,
                     latency_ms=latency, first_token_ms=first_token_ms, stream=True,
                     text=raw_stream.text(), usage=usage, error=error_text,
                     upstream_body=payload, upstream_headers=up_headers,

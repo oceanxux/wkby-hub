@@ -110,6 +110,7 @@ func TestSingleAccountNoCooldownOrLoginFallback(t *testing.T) {
 	}
 	p.mu.Lock()
 	p.byUID[a.UID].until = time.Now().Add(-time.Second)
+	p.byUID[a.UID].rateLimit = nil // 同时结束独立保存的服务端等待窗口。
 	p.mu.Unlock()
 	if p.Pick("m") != a {
 		t.Fatal("did not resume original")

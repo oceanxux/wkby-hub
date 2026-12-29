@@ -11,20 +11,21 @@ import (
 	"workbuddy2api/internal/pool"
 )
 
-// encoding/json 会忽略写给 bool 的 null，重复键会覆盖前值。两者都可能意外关闭固定模式。
-type singleAccountKey struct{ seen bool }
+// encoding/json 会忽略写给 bool 的 null，重复键会覆盖前值。
+type poolFlag struct{ seen bool }
 
-func (k *singleAccountKey) UnmarshalJSON(b []byte) error {
+func (k *poolFlag) UnmarshalJSON(b []byte) error {
 	if k.seen || (string(b) != "true" && string(b) != "false") {
-		return errors.New("pool.single_account 只能出现一次，且必须为布尔值")
+		return errors.New("pool.single_account 和 pool.expiring_first 各只能出现一次，且必须为布尔值")
 	}
 	k.seen = true
 	return nil
 }
 
-func validateSingleAccount(raw []byte) error {
+func validatePoolFlags(raw []byte) error {
 	type fields struct {
-		Flag singleAccountKey `json:"single_account"`
+		SingleAccount poolFlag `json:"single_account"`
+		ExpiringFirst poolFlag `json:"expiring_first"`
 	}
 	// 旧配置可以缺键。显式 null 表示写入异常，不能当作有效的关闭指令。
 	doc := &struct {

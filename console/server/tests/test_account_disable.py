@@ -39,6 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from server import config  # noqa: E402
 from server.services import tencent  # noqa: E402
 from server.services import wb2api  # noqa: E402
+from server.services.filelock import refresh_lock_path  # noqa: E402
 
 UID = '99a07e71deadbeef'
 
@@ -69,7 +70,7 @@ class DisableToggleTest(unittest.TestCase):
             pass
 
     def _names(self) -> list[str]:
-        return sorted(p.name for p in self.dir.iterdir())
+        return sorted(p.name for p in self.dir.iterdir() if not p.match('.wb-refresh-*.lock'))
 
     def test_disable_renames_and_keeps_bytes(self) -> None:
         before = (self.dir / self.fname).read_bytes()
@@ -216,40 +217,25 @@ class AtomicAuthWriteTest(unittest.TestCase):
         self.assertNotEqual(names[0], names[1],
                             '两次写用了同一个临时文件名 —— 并发时会互相覆盖/删除')
 
-    def test_file_mode_is_group_and_other_readable(self) -> None:
-        """写出来的账号文件必须**可被其他 uid 读**（宿主部署的关键前提）。
-
-        自审发现：改成 mkstemp 后权限从 umask 的 0644 变成固定的 0600 ——
-        宿主部署下本面板以 root 写、上游容器以 uid 10001 读，0600 会让上游读不到
-        该账号（表现为账号加进去了但池里没有，且没有任何报错）。
-
-        上游自己的 SaveAtomic 用 0o600，但那是「同进程既写又读」；我们跨 uid，
-        前提不同。Windows 权限位语义不完整，故在 POSIX 上才有意义。
-        """
+    def test_file_mode_supports_service_group_but_not_unrelated_users(self) -> None:
+        """允许同组的面板及上游读取，其他本机用户不能读取新凭证。"""
         tencent.write_auth_file(self._acct())
         mode = (config.AUTH_DIR / 'workbuddy-u1.json').stat().st_mode
-        self.assertTrue(mode & 0o044,
-                        f'文件权限 {oct(mode)} —— 其他 uid 读不到，宿主部署会失败')
+        self.assertTrue(mode & 0o040)
+        if os.name == 'posix':
+            self.assertEqual(mode & 0o777, 0o640)
 
-    def test_explicitly_chmods_to_world_readable(self) -> None:
-        """必须**显式** chmod 到可被其他 uid 读 —— 不能依赖 mkstemp 的默认权限。
-
-        上一条断言的是「结果」，但它在 Windows 上会空转（那边 mkstemp 给 0666，
-        权限位语义不完整，去掉 chmod 也照样通过）。所以这里直接钉住**行为**：
-        写入过程里必须对临时文件调过 chmod 且目标模式含 group/other 读位。
-
-        POSIX 上 mkstemp 固定 0600，不显式 chmod 就会破坏跨 uid 读取（宿主部署
-        下本面板以 root 写、上游容器以 10001 读）。
-        """
-        calls: list[tuple] = []
-
-        with unittest.mock.patch('os.chmod', side_effect=lambda *a, **k: calls.append(a)):
+    def test_explicitly_limits_new_credential_permissions(self) -> None:
+        """在 Windows 也能核验 POSIX 目标模式。"""
+        with unittest.mock.patch.object(os, 'chmod', wraps=os.chmod) as change:
             tencent.write_auth_file(self._acct())
+        self.assertEqual(change.call_args.args[1], 0o640)
 
-        self.assertTrue(calls, '写入过程没有 chmod —— POSIX 上会留下 0600')
-        mode = calls[0][1]
-        self.assertTrue(mode & 0o044,
-                        f'chmod 到 {oct(mode)}：其他 uid 仍读不到（宿主部署会失败）')
+    def _assert_account_and_lock(self, target: Path) -> None:
+        lock = refresh_lock_path(target)
+        self.assertEqual(set(config.AUTH_DIR.iterdir()), {target, lock})
+        self.assertTrue(lock.is_file() and not lock.is_symlink())
+        self.assertEqual(lock.read_bytes(), b'')
 
     def test_group_chown_denied_does_not_block_write(self) -> None:
         """属组改不动不该阻断写入 —— 属主对齐就够了。
@@ -270,6 +256,8 @@ class AtomicAuthWriteTest(unittest.TestCase):
         tencent.write_auth_file(self._acct(token='OLD'))
         target = config.AUTH_DIR / 'workbuddy-u1.json'
         mode_before = target.stat().st_mode & 0o777
+        uid_before = target.stat().st_uid
+        lock_before = refresh_lock_path(target).stat()
 
         def _deny_group(path, uid, gid):
             if gid != -1:
@@ -282,9 +270,9 @@ class AtomicAuthWriteTest(unittest.TestCase):
         data = json.loads(target.read_text(encoding='utf-8'))
         self.assertEqual(data['auth']['accessToken'], 'NEW', '新 token 没写进去')
         self.assertEqual(target.stat().st_mode & 0o777, mode_before, '权限模式没保住')
-        leftovers = [p.name for p in config.AUTH_DIR.iterdir()
-                     if p.name != 'workbuddy-u1.json']
-        self.assertEqual(leftovers, [], f'留下了临时文件：{leftovers}')
+        self.assertEqual(target.stat().st_uid, uid_before)
+        self._assert_account_and_lock(target)
+        self.assertTrue(os.path.samestat(lock_before, refresh_lock_path(target).stat()))
 
     def test_owner_chown_denied_fails_write(self) -> None:
         """属主改不动必须报错：跨 uid 部署时上游正是靠属主读文件的。
@@ -298,6 +286,7 @@ class AtomicAuthWriteTest(unittest.TestCase):
         tencent.write_auth_file(self._acct(token='OLD'))
         target = config.AUTH_DIR / 'workbuddy-u1.json'
         before = target.read_bytes()
+        lock_before = refresh_lock_path(target).stat()
 
         def _deny(*_a, **_k):
             raise PermissionError(1, 'Operation not permitted')
@@ -307,9 +296,8 @@ class AtomicAuthWriteTest(unittest.TestCase):
                 tencent.write_auth_file(self._acct(token='NEW'))
 
         self.assertEqual(target.read_bytes(), before, '写失败却动了原账号文件')
-        leftovers = [p.name for p in config.AUTH_DIR.iterdir()
-                     if p.name != 'workbuddy-u1.json']
-        self.assertEqual(leftovers, [], f'留下了临时文件：{leftovers}')
+        self._assert_account_and_lock(target)
+        self.assertTrue(os.path.samestat(lock_before, refresh_lock_path(target).stat()))
 
     def test_rejects_uid_that_would_escape_auth_dir(self) -> None:
         """uid 来自腾讯响应，是外部输入；异常形态必须拒绝，不能拼进文件名。
@@ -334,9 +322,8 @@ class AtomicAuthWriteTest(unittest.TestCase):
     def test_write_leaves_no_temp_file(self) -> None:
         """写完不能留下临时文件（它在 auths 目录里会让人以为是垃圾或半个账号）。"""
         tencent.write_auth_file(self._acct())
-        leftovers = [p.name for p in config.AUTH_DIR.iterdir()
-                     if p.name != 'workbuddy-u1.json']
-        self.assertEqual(leftovers, [], f'留下了多余文件：{leftovers}')
+        target = config.AUTH_DIR / 'workbuddy-u1.json'
+        self._assert_account_and_lock(target)
 
     def test_temp_file_is_not_matched_by_upstream_glob(self) -> None:
         """临时文件名既不能匹配上游的 `workbuddy*.json`，也不能进目录指纹。
@@ -400,9 +387,7 @@ class AtomicAuthWriteTest(unittest.TestCase):
 
         self.assertEqual(json.loads(target.read_text(encoding='utf-8'))['auth']['accessToken'],
                          'GOOD', '写失败把原凭证弄坏了')
-        leftovers = [p.name for p in config.AUTH_DIR.iterdir()
-                     if p.name != 'workbuddy-u1.json']
-        self.assertEqual(leftovers, [], f'失败后留下临时文件：{leftovers}')
+        self.assertEqual(set(config.AUTH_DIR.iterdir()), {target, refresh_lock_path(target)})
 
 
 if __name__ == '__main__':

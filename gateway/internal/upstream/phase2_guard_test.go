@@ -151,6 +151,7 @@ func TestAfterTools11153Rescue(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := New()
+	c.GlobalEnabled = true
 	c.ChatBaseCN = srv.URL
 	c.ChatBaseGlobal = srv.URL
 	a := &auth.Auth{UID: "u1", AccessToken: "at", Domain: "www.workbuddy.ai"}

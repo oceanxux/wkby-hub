@@ -647,6 +647,12 @@ class RealPgTest(_Case):  # pragma: no cover - 只在有 PG 的环境跑
         cfg = self._cfg()
         self.db.execute('INSERT INTO account_notes(uid, note, updated_at) '
                         'VALUES(?, ?, ?)', ('pg-roundtrip', 'before', 1))
+        # 独立组恢复配置时应同时恢复绑定和等待期限，避免提前发出请求。
+        state = json.dumps({'cn': {'owner': 'a' * 64, 'file': 'b' * 64, 'epoch': 'c' * 32,
+                                   'until': 4102444800, 'reason': '429 rate limit'}})
+        self.db.execute('INSERT INTO upstreams(name, base_url, auth_dir, local_single_account, '
+                        'local_pin_state, local_expiring_first, created_at, updated_at) VALUES(?, ?, ?, 1, ?, 1, 1, 1)',
+                        ('pg-pin', config.WB2API_BASE, str(config.DATA_DIR / 'pin'), state))
         self.db.execute('INSERT INTO settings(key, value) VALUES(?, ?)',
                         ('model_map', '{"pg": "x"}'))
         self.db.execute('INSERT INTO settings(key, value) VALUES(?, ?)',
@@ -658,6 +664,7 @@ class RealPgTest(_Case):  # pragma: no cover - 只在有 PG 的环境跑
         self.assertNotIn('api_tokens', exported['tables'])
 
         self.db.execute('DELETE FROM account_notes WHERE uid = ?', ('pg-roundtrip',))
+        self.db.execute("DELETE FROM upstreams WHERE name = 'pg-pin'")
         self.db.execute("DELETE FROM settings WHERE key = 'model_map'")
         self.db.execute("UPDATE settings SET value = '\"https://local-kept\"' "
                         "WHERE key = 'github_mirror'")
@@ -667,6 +674,10 @@ class RealPgTest(_Case):  # pragma: no cover - 只在有 PG 的环境跑
                                 ('pg-roundtrip',))
         self.assertIsNotNone(row, '数据表应随恢复回来')
         self.assertEqual(row['note'], 'before')
+        row = self.db.query_one("SELECT local_single_account, local_pin_state, local_expiring_first "
+                                "FROM upstreams WHERE name = 'pg-pin'")
+        self.assertIsNotNone(row)
+        self.assertEqual(tuple(row), (1, state, 1))
         row = self.db.query_one("SELECT value FROM settings WHERE key = 'model_map'")
         self.assertIsNotNone(row, '白名单里的业务配置应随恢复回来')
         self.assertEqual(json.loads(row['value']), {'pg': 'x'})
@@ -679,7 +690,7 @@ class RealPgTest(_Case):  # pragma: no cover - 只在有 PG 的环境跑
 if __name__ == '__main__':
     unittest.main()
 
-class AutoExportBackoffTest(unittest.TestCase):
+class AutoExportBackoffTest(_Case):
     """自动导出失败后的退避（issue #457 的第二个遗留）。
 
     事故形态：`tap_turns` 一次导出吃 500MB 被内核 OOM kill。进程直接消失，
@@ -691,11 +702,7 @@ class AutoExportBackoffTest(unittest.TestCase):
     """
 
     def setUp(self) -> None:
-        db.connect()
-        db.set_setting(pgsync.LAST_ATTEMPT_KEY, 0)
-        db.set_setting(pgsync.FAIL_COUNT_KEY, 0)
-
-    def tearDown(self) -> None:
+        super().setUp()
         db.set_setting(pgsync.LAST_ATTEMPT_KEY, 0)
         db.set_setting(pgsync.FAIL_COUNT_KEY, 0)
 
@@ -734,33 +741,35 @@ class AutoExportBackoffTest(unittest.TestCase):
     def test_hard_kill_still_stamps_attempt(self) -> None:
         """端到端：子进程调 start_job 后被 SIGKILL，尝试时刻仍在库里。"""
         import subprocess
-        import sys as _sys
-        import tempfile as _tmp
-        workdir = _tmp.mkdtemp()
+        workdir = self.enterContext(tempfile.TemporaryDirectory())
         env = dict(os.environ)
         env['WB_DATA_DIR'] = workdir
         # 子进程只能使用这次测试的临时目录，不能继承宿主机另行设置的库路径。
         env.pop('WB_DB', None)
         env['PYTHONPATH'] = os.environ.get('PYTHONPATH', '')
         code = '\n'.join([
+            'import os',
             'from server import db',
             'db.connect()',
             'from server.services import pgsync',
             "db.set_setting('pg_sync_config', {'host':'127.0.0.1','port':1,"
             "'dbname':'x','user':'u','password':'p','enabled':False,"
             "'interval_minutes':0})",
-            "print(pgsync.start_job('export'), flush=True)",
+            "print(os.getpid(), pgsync.start_job('export'), flush=True)",
             'import time; time.sleep(30)',
         ])
-        proc = subprocess.Popen([_sys.executable, '-S', '-c', code], env=env,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                text=True)
-        try:
-            first = proc.stdout.readline()
-            self.assertIn('True', first, f'子进程没能启动任务：{first!r}')
-        finally:
-            proc.kill()          # 等价 SIGKILL：finally 不执行
-            proc.wait()
+        # Windows venv 的 python.exe 会转发到另一个进程，杀掉启动器时数据库可能仍在写。
+        # 子进程以 -S 运行，直接使用对应的解释器，核对写库进程的 PID 后再强制终止。
+        exe = (getattr(sys, '_base_executable', None) if os.name == 'nt' else None) or sys.executable
+        with subprocess.Popen([exe, '-S', '-c', code], env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as proc:
+            try:
+                first = proc.stdout.readline()
+                self.assertIn('True', first, f'子进程没能启动任务：{first!r}')
+                self.assertEqual(first.split()[0], str(proc.pid))
+            finally:
+                proc.kill()
+                proc.wait()
         conn = sqlite3.connect(str(pathlib.Path(workdir) / 'manager.db'))
         try:
             row = conn.execute('SELECT value FROM settings WHERE key = ?',

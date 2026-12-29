@@ -1,8 +1,9 @@
 'use client';
 
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useCallback, useEffect, useId, useRef, useState} from 'react';
 import {CalendarClock, Loader2, Play, Plus, RotateCcw, Save, TriangleAlert, X} from 'lucide-react';
 import {accountApi, errText, settingsApi} from '@/lib/api';
+import {BASE_PATH} from '@/lib/base-path';
 import type {
   DailyPlan,
   DailyTask,
@@ -27,6 +28,8 @@ import {notify} from '@/lib/toast';
 import {useI18n, useT} from '@/lib/i18n/provider';
 import {RichText} from '@/lib/i18n/rich-text';
 import {useRealm} from '@/lib/realm-context';
+import {ConfirmDialog} from '@/components/common/layout/ConfirmDialog';
+import {LoadError} from '@/components/common/states/LoadError';
 import {CreditQueueSection} from './CreditQueueSection';
 import {UpstreamReloadNotice} from '@/components/common/settings/UpstreamReloadNotice';
 import {Button} from '@/components/ui/button';
@@ -214,6 +217,7 @@ function UnifiedTaskRow({
   runDisabled,
   runTitle,
   onRunNow,
+  onConfirmFull,
 }: {
   checked: boolean;
   disabled?: boolean;
@@ -227,11 +231,27 @@ function UnifiedTaskRow({
   runDisabled?: boolean;
   runTitle?: string;
   onRunNow?: () => void;
+  onConfirmFull?: () => Promise<void>;
 }) {
   const t = useT();
+  const descriptionId = useId();
+  const runButton = (
+    <Button
+      size="sm"
+      variant="outline"
+      className="rounded-full"
+      disabled={runDisabled}
+      title={runTitle}
+      onClick={onConfirmFull ? undefined : onRunNow}
+    >
+      {runBusy ? <Loader2 className="animate-spin" /> : <Play />}
+      {t('tasks.planRunNow')}
+    </Button>
+  );
   return (
     <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-      <Switch checked={checked} disabled={disabled} onCheckedChange={onCheckedChange} aria-label={label} />
+      <Switch checked={checked} disabled={disabled} onCheckedChange={onCheckedChange}
+        aria-label={label} aria-describedby={descriptionId} />
       <div className="min-w-[9rem] flex-1">
         <div className="flex items-center gap-1.5 text-xs">
           {warn && <TriangleAlert className="h-3.5 w-3.5 shrink-0 text-amber-500" />}
@@ -245,8 +265,9 @@ function UnifiedTaskRow({
           )}
         </div>
         <div
+          id={descriptionId}
           className={
-            'text-[11px] leading-4 ' +
+            'text-xs leading-5 ' +
             (warn ? 'text-amber-600 dark:text-amber-400' : 'text-muted-foreground')
           }
         >
@@ -254,17 +275,17 @@ function UnifiedTaskRow({
         </div>
       </div>
       {controls}
-      <Button
-        size="sm"
-        variant="outline"
-        className="rounded-full"
-        disabled={runDisabled}
-        title={runTitle}
-        onClick={onRunNow}
-      >
-        {runBusy ? <Loader2 className="animate-spin" /> : <Play />}
-        {t('tasks.planRunNow')}
-      </Button>
+      {onConfirmFull ? (
+        <ConfirmDialog
+          trigger={runButton}
+          title={t('tasks.runFullConfirmTitle')}
+          description={t('tasks.dailyFullConfirmBody')}
+          confirmText={t('tasks.runFullConfirmOk')}
+          destructive
+          confirmDisabled={runDisabled}
+          onConfirm={onConfirmFull}
+        />
+      ) : runButton}
     </div>
   );
 }
@@ -282,7 +303,7 @@ export function RefreshPlanCard({onRan}: {onRan?: () => void}) {
       </div>
       <UpstreamReloadNotice />
       <TokenPlanSection onRan={onRan} />
-      <div className="border-t border-border/60 pt-3">
+      <div id="daily-checkin" tabIndex={-1} className="scroll-mt-20 border-t border-border/60 pt-3">
         <DailyTasksSection onRan={onRan} />
       </div>
       <CreditQueueSection />
@@ -349,14 +370,14 @@ function TokenPlanSection({onRan}: {onRan?: () => void}) {
       } else {
         notify.warn(t('tasks.planRunPartial', {failed: r.failed}), detail);
       }
-      await load();
+      setPlan(current => current && {...current, last_run: r.last_run, next_run: r.next_run});
       onRan?.();
     } catch (e) {
       notify.err(errText(e));
     } finally {
       setRunning(false);
     }
-  }, [load, onRan, t]);
+  }, [onRan, t]);
 
   if (loading) {
     return (
@@ -367,8 +388,10 @@ function TokenPlanSection({onRan}: {onRan?: () => void}) {
     );
   }
 
+  if (!plan) return <LoadError onRetry={load} />;
+
   return (
-    <div>
+    <fieldset className="min-w-0" aria-label={t('tasks.planTokenSection')} disabled={saving}>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-2">
           <Switch checked={enabled} onCheckedChange={setEnabled}
@@ -421,7 +444,7 @@ function TokenPlanSection({onRan}: {onRan?: () => void}) {
           {plan?.next_run ? fmtDateTime(plan.next_run) : t('tasks.planDisabled')}
         </span>
       </div>
-    </div>
+    </fieldset>
   );
 }
 
@@ -429,6 +452,47 @@ function draftOf(p: DailyPlan): DailyPlan {
   const out = {} as DailyPlan;
   for (const {key} of DAILY_TASKS) out[key] = {...p[key]};
   return out;
+}
+
+type CheckinSide = 'panel' | 'upstream';
+// 两边都关闭时服务端没有执行方字段。只记住当前面板下次应显示哪一组时刻，
+// 不保存账号或任务配置。已启用的服务端排程始终优先于浏览器偏好。
+const CHECKIN_SIDE_KEY = `wb.checkin-side:${BASE_PATH}`;
+
+function preferredCheckinSide(): CheckinSide | undefined {
+  try {
+    const side = window.localStorage.getItem(CHECKIN_SIDE_KEY);
+    if (side === 'panel' || side === 'upstream') return side;
+  } catch {
+    // 隐私模式下沿用当前页的选择。
+  }
+}
+
+function rememberCheckinSide(side: CheckinSide) {
+  try {
+    window.localStorage.setItem(CHECKIN_SIDE_KEY, side);
+  } catch {
+    // 本地偏好失败不影响保存排程。
+  }
+}
+
+function CheckinExecutor({value, onChange}: {value: CheckinSide; onChange: (side: CheckinSide) => void}) {
+  const t = useT();
+  return (
+    <Select value={value} onValueChange={(next) => {
+      if (next !== 'upstream' && next !== 'panel') return;
+      onChange(next);
+      rememberCheckinSide(next);
+    }}>
+      <SelectTrigger className="h-8 w-auto gap-2 bg-background" aria-label={t('tasks.checkinExecutor')}>
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        <SelectItem value="panel">{t('tasks.checkinPanel')}</SelectItem>
+        <SelectItem value="upstream">{t('tasks.checkinUpstream')}</SelectItem>
+      </SelectContent>
+    </Select>
+  );
 }
 
 /**
@@ -446,8 +510,7 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
   const [upError, setUpError] = useState<string | null>(null);
   const [upDraft, setUpDraft] = useState<UpstreamScheduleDraft>(defaultUpstreamSchedule);
   const upOrig = useRef<UpstreamScheduleDraft>(defaultUpstreamSchedule());
-  /** 签到归属侧：面板已启用时走 panel，否则若上游自动签到开启则沿用 upstream */
-  const [checkinSide, setCheckinSide] = useState<'panel' | 'upstream'>('panel');
+  const [checkinSide, setCheckinSide] = useState<CheckinSide>('panel');
   const [sched, setSched] = useState<TaskSchedulerStatus | null>(null);
   const [applying, setApplying] = useState<'upstream' | 'panel' | null>(null);
   const [loading, setLoading] = useState(true);
@@ -484,7 +547,8 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
             school_hours: [...picked.school_hours],
             cat_hours: [...picked.cat_hours],
           };
-          setCheckinSide(!p.checkin.enabled && picked.checkin_enabled ? 'upstream' : 'panel');
+          const side = p.checkin.enabled ? 'panel' : picked.checkin_enabled ? 'upstream' : preferredCheckinSide();
+          setCheckinSide(current => side ?? current);
         } else {
           setCheckinSide('panel');
         }
@@ -567,7 +631,7 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
 
   /**
    * 一键收敛两套调度（issue #375）：`upstream` 关掉面板的签到/领取补偿，
-   * `panel` 打开面板的这两项并关掉上游 checkin/activity。两套同时跑虽然幂等，
+   * `panel` 打开面板的这两项并关掉上游 checkin，保留 activity。两套同时跑虽然幂等，
    * 但会让账号多一次写请求、也让「谁在跑」变得说不清，所以保留显式入口。
    */
   const applyKeep = useCallback(async (keep: 'upstream' | 'panel') => {
@@ -577,7 +641,7 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
       setPlan(r.plan);
       setDraft(draftOf(r.plan));
       setSched(r.scheduler);
-      // keep 会同时改上游 config（checkin/activity 开关），必须重取上游草稿，
+      // keep 会同时改上游 config（checkin 开关），必须重取上游草稿，
       // 否则界面上的签到归属侧与上游开关会停在旧状态。
       await load();
       notify.ok(t(keep === 'upstream'
@@ -611,6 +675,9 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
           reloadHint = saved?.reload_hint;
         }
       }
+      if (upReady && !draft.checkin.enabled && !upDraft.checkin_enabled) {
+        rememberCheckinSide(checkinSide);
+      }
       await load();
       if (reloadHint) {
         notify.warn(t('settings.savedManualStep'), reloadHint);
@@ -624,25 +691,36 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
     } finally {
       setSaving(false);
     }
-  }, [draft, delayErr, load, panelDirty, t, tp, upDirty, upDraft]);
+  }, [checkinSide, draft, delayErr, load, panelDirty, t, tp, upDirty, upDraft, upReady]);
 
-  const runNow = useCallback(async (task: DailyTask) => {
-    setRunning(task);
+  const runLock = useRef(false);
+  const runNow = useCallback(async (...args: Parameters<typeof accountApi.runDailyTask>) => {
+    if (runLock.current) return;
+    runLock.current = true;
+    setRunning(args[0]);
     try {
-      const r = await accountApi.runDailyTask(task);
+      const r = await accountApi.runDailyTask(...args);
       if (r.ok) {
         notify.ok(t('tasks.dailyRunDone'), r.message);
       } else {
         notify.warn(t('tasks.dailyRunFailed'), r.message);
       }
-      await load();
+      // 手动执行只更新本次运行标记。重新加载两端配置会覆盖执行前和等待期间的草稿。
+      const task = args[0];
+      const lastRun = r.plan[task].last_run;
+      const updateMarker = (current: DailyPlan | null) => current && ({
+        ...current, [task]: {...current[task], last_run: lastRun},
+      });
+      setPlan(updateMarker);
+      setDraft(updateMarker);
       onRan?.();
     } catch (e) {
       notify.err(errText(e));
     } finally {
+      runLock.current = false;
       setRunning(null);
     }
-  }, [load, onRan, t]);
+  }, [onRan, t]);
 
   const runKeepaliveNow = useCallback(async () => {
     setRunning('keepalive');
@@ -662,7 +740,7 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
     }
   }, [onRan, t]);
 
-  if (loading || !draft) {
+  if (loading) {
     return (
       <div className="flex items-center gap-2 text-xs text-muted-foreground" aria-busy="true">
         <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -670,19 +748,35 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
       </div>
     );
   }
+  if (!draft) return <LoadError onRetry={load} />;
 
   const today = new Date().toLocaleDateString('sv-SE');
   const unreadableMsg = upError || (upCfg && upCfg.available === false ? upCfg.error : undefined);
+  const viaUpstream = upReady && checkinSide === 'upstream';
+  // 先停用并保存，再允许切换，避免两个独立保存请求有一个失败时造成双开。
+  const bothOff = upReady && !plan?.checkin.enabled && !upOrig.current.checkin_enabled;
+  const canChooseSide = bothOff && !checkinEnabled;
+  const bothOn = upReady && draft.checkin.enabled && upDraft.checkin_enabled;
+  const checkinNote = viaUpstream ? t('tasks.checkinUpstreamNote') : t('tasks.checkinPanelNote');
+  const conflicts = sched?.upstream.available && sched.conflicts.length > 0 ? sched.conflicts
+    : upReady && plan?.checkin.enabled && upOrig.current.checkin_enabled ? ['checkin'] : [];
 
   return (
-    <div className="space-y-3">
+    <fieldset className="min-w-0 space-y-3" aria-label={t('tasks.dailyTitle')} disabled={saving || applying !== null}>
       <div>
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="text-xs font-medium">{t('tasks.dailyTitle')}</div>
+          <div className="flex items-center gap-2 text-xs font-medium">
+            {t('tasks.dailyTitle')}
+            {dirty && (
+              <a href="#save-daily-plan" className="text-muted-foreground underline underline-offset-2">
+                {t('gatewayCors.unsaved')}
+              </a>
+            )}
+          </div>
           <div className="text-[11px] text-muted-foreground">{t('tasks.dailyHint')}</div>
         </div>
 
-        {sched && sched.conflicts.length > 0 && (
+        {upReady && conflicts.length > 0 && (
           <div className="mt-2 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-[11px] leading-5 text-amber-700 dark:text-amber-300">
             <div className="flex items-center gap-1.5 font-medium">
               <TriangleAlert className="h-3.5 w-3.5" />
@@ -690,20 +784,20 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
             </div>
             <div className="mt-1">
               {t('tasks.schedulerConflictDesc', {
-                tasks: sched.conflicts
+                tasks: conflicts
                   .map((k) => t(k === 'checkin' ? 'accounts.dailyCheckin' : 'accounts.dailyCompensation'))
                   .join(' / '),
               })}
             </div>
             <div className="mt-2 flex flex-wrap gap-2">
               <Button size="sm" variant="outline" className="rounded-full"
-                      disabled={applying !== null}
+                      disabled={dirty || applying !== null}
                       onClick={() => void applyKeep('upstream')}>
                 {applying === 'upstream' ? <Loader2 className="animate-spin" /> : null}
                 {t('tasks.schedulerKeepUpstream')}
               </Button>
               <Button size="sm" variant="outline" className="rounded-full"
-                      disabled={applying !== null}
+                      disabled={dirty || applying !== null}
                       onClick={() => void applyKeep('panel')}>
                 {applying === 'panel' ? <Loader2 className="animate-spin" /> : null}
                 {t('tasks.schedulerKeepPanel')}
@@ -737,22 +831,27 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
             checked={checkinEnabled}
             onCheckedChange={toggleCheckin}
             label={t('accounts.dailyCheckin')}
-            description={t('accounts.dailyCheckinNote')}
-            ranToday={(plan?.checkin.last_run || '').startsWith(today)}
+            description={bothOn ? t('tasks.checkinBothNote') : [
+              checkinNote, upReady && !bothOff ? t('tasks.checkinSwitchHint') : '',
+            ].filter(Boolean).join(' ')}
+            ranToday={!viaUpstream && !bothOn && (plan?.checkin.last_run || '').startsWith(today)}
             controls={
-              checkinSide === 'upstream' && upReady ? (
-                <HoursMultiSelect
-                  hours={upDraft.checkin_hours}
-                  onChange={(next) => patchUp('checkin_hours', next)}
-                  ariaLabel={t('accounts.dailyCheckin')}
-                />
-              ) : (
-                <HourSelect
-                  value={draft.checkin.hour}
-                  onChange={(h) => patchPanel('checkin', {hour: h})}
-                  ariaLabel={t('accounts.dailyCheckin')}
-                />
-              )
+              <>
+                {canChooseSide && <CheckinExecutor value={checkinSide} onChange={setCheckinSide} />}
+                {viaUpstream ? (
+                  <HoursMultiSelect
+                    hours={upDraft.checkin_hours}
+                    onChange={(next) => patchUp('checkin_hours', next)}
+                    ariaLabel={t('accounts.dailyCheckin')}
+                  />
+                ) : (
+                  <HourSelect
+                    value={draft.checkin.hour}
+                    onChange={(h) => patchPanel('checkin', {hour: h})}
+                    ariaLabel={t('accounts.dailyCheckin')}
+                  />
+                )}
+              </>
             }
             runBusy={running === 'checkin'}
             runDisabled={running !== null}
@@ -781,7 +880,8 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
                 }
                 runBusy={running === key}
                 runDisabled={running !== null}
-                onRunNow={() => void runNow(key)}
+                onRunNow={key === 'full' ? undefined : () => void runNow(key)}
+                onConfirmFull={key === 'full' ? () => runNow('full', true) : undefined}
               />
             );
           })}
@@ -793,8 +893,8 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
                 <UnifiedTaskRow
                   checked={upDraft.travel_enabled}
                   onCheckedChange={(v) => patchUp('travel_enabled', v)}
-                  label={tp('猫猫旅行')}
-                  description={tp('自动推进「猫猫旅行」：领养 / 派出 / 领取到站奖励，可获得积分')}
+                  label={t('tasks.kindTravel')}
+                  description={t('tasks.travelScheduleHint')}
                   controls={
                     <HoursMultiSelect
                       hours={upDraft.travel_hours}
@@ -810,8 +910,8 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
               <UnifiedTaskRow
                 checked={upDraft.activity_enabled}
                 onCheckedChange={(v) => patchUp('activity_enabled', v)}
-                label={tp('活跃上报')}
-                description={tp('每日上报一次对话活跃，点亮连续登录并解锁领养前置任务（领猫需要）')}
+                label={t('tasks.kindActivity')}
+                description={t('tasks.activityScheduleHint')}
                 controls={
                   <>
                     <UnitSelect
@@ -898,7 +998,8 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
             <div className="flex flex-wrap items-center gap-2 text-[11px] text-amber-600 dark:text-amber-400">
               <TriangleAlert className="h-3.5 w-3.5 shrink-0" />
               <span>{t('settings.cfgUnreadable')}：{unreadableMsg}</span>
-              <Button size="sm" variant="ghost" className="h-6 rounded-full px-2 text-[11px]" onClick={() => void load()}>
+              <Button size="sm" variant="ghost" className="h-6 rounded-full px-2 text-[11px]"
+                      disabled={dirty} onClick={() => void load()}>
                 {t('state.retry')}
               </Button>
             </div>
@@ -953,7 +1054,7 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
 
       {/* 全局唯一保存入口 */}
       <div className="flex items-center gap-2 pt-0.5">
-        <Button size="sm" variant={dirty ? 'default' : 'outline'} className="rounded-full"
+        <Button id="save-daily-plan" size="sm" variant={dirty ? 'default' : 'outline'} className="scroll-mt-20 rounded-full"
                 disabled={!dirty || saving || !!delayErr} onClick={saveAll}>
           {saving ? <Loader2 className="animate-spin" /> : <Save />}
           {t('common.save')}
@@ -966,6 +1067,6 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
           </Button>
         )}
       </div>
-    </div>
+    </fieldset>
   );
 }

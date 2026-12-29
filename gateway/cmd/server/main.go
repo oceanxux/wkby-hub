@@ -105,6 +105,7 @@ func main() {
 	}
 	p.SetCreditExhausted(cfg.CreditExhaustedDur) // 积分耗尽后的冷却时长（credit_exhausted，0 = 旧行为）               // 软冷却指数退避封顶（soft_rate_max，默认 2h）
 	p.SetWeights(cfg.Pool.IdleWeightPerHour, cfg.Pool.IdleWeightMax)
+	p.SetExpiryPolicy(cfg.ExpiringSoonDur, cfg.Pool.ExpiringFirst)
 	p.SetCostExploreInterval(cfg.CostExploreIntervalDur) // costTier 探索窗口（issue #136，默认 30m；0 关停）
 	stopSingleWatch := startSingleAccountConfig(*cfgPath, cfg, p, 2*time.Second)
 	defer stopSingleWatch()
@@ -150,8 +151,8 @@ func main() {
 
 	up := upstream.New()
 	up.RefreshPaused = p.RiskPaused
-	up.OnRefreshRateLimit = func(uid string, retryAfter time.Duration) { p.PauseRefreshRateLimited(uid, retryAfter) }
-	up.OnRefreshSuccess = p.NoteRefreshSuccess
+	up.OnRefreshRateLimit = p.PauseRefreshRateLimitedFor
+	up.OnRefreshSuccess = p.NoteRefreshSuccessFor
 	// 短 RPC 总时长上限（refresh/checkin/balance/FetchModels），语义不变。
 	up.HTTP.Timeout = time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second
 	// 聊天 SSE 首字节前（响应头）上限：cfg 已 normalize（缺省回落 timeout_seconds）。
