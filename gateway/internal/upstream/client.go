@@ -68,6 +68,7 @@ const (
 	ErrAccountRestricted
 	ErrAuthGateway // 身份网关的 HTML 拒绝页。停止本次请求，不记为凭据失败。
 	ErrAuthRealm   // 本地配置停用了凭据所属版本。不得把凭据发往其它版本。
+	ErrModelBusy   // 14003 且上游明确指向模型容量。等待不应罚到账号或其它模型。
 )
 
 func (k ErrKind) String() string {
@@ -118,6 +119,8 @@ func (k ErrKind) String() string {
 		return "auth_gateway_unavailable"
 	case ErrAuthRealm:
 		return "auth_realm_unavailable"
+	case ErrModelBusy:
+		return "model_busy"
 	case ErrClient:
 		return "client"
 	default:
@@ -182,8 +185,16 @@ type Error struct {
 	// 挂载点」）：Kind 决定「罚不罚」，RetryAfter 决定「罚多久」，同为上游
 	// 响应的一等公民，与 Kind/Status/Msg 同居信封而非另开解析层。
 	RetryAfter    time.Duration
-	retryDisabled bool // 原始信封明确禁止重试，脱敏或截断后仍需保留。
-	gatewayPage   bool // 不透传 HTML 网关页，避免回显账号或请求信息。
+	retryDisabled bool   // 原始信封明确禁止重试，脱敏或截断后仍需保留。
+	accessExpired bool   // 仅作下一次独立请求的续期依据，不可据此重发当前请求。
+	gatewayPage   bool   // 不透传 HTML 网关页，避免回显账号或请求信息。
+	rejection     string // 本次请求的拒绝类别，脱敏后仍须保留该判据。
+}
+
+// RequestRejected reports a request-level rejection. It is not evidence
+// against the account, its session, or the model.
+func (e *Error) RequestRejected() bool {
+	return e != nil && e.rejection != ""
 }
 
 func (e *Error) Error() string {
@@ -370,10 +381,14 @@ var (
 // softRateTimeLayout 上游重置时间的格式（无时区后缀；时区固定 UTC+8）。
 const softRateTimeLayout = "2006-01-02 15:04:05"
 
-// IsModelRateLimit 报告 429 body 是否明确指向模型级限流（业务 code 6004）。
+// IsModelRateLimit 报告 429 body 是否明确指向模型级限流（业务 code 6004 或 14024）。
 // 用于区分"账号级软限流"（按账号冷却）与"模型级用量限流"（切模型即可用）。
 func IsModelRateLimit(body string) bool {
-	return strings.Contains(body, modelRateLimitCode) && readErrorSignals(body).code == modelRateLimitCode
+	if !strings.Contains(body, modelRateLimitCode) && !strings.Contains(body, "14024") {
+		return false
+	}
+	code := readErrorSignals(body).code
+	return code == modelRateLimitCode || code == "14024"
 }
 
 // IsModelBusy 报告 429 body 是否为上游「模型繁忙 / 算力饱和」（业务 code 14003）。
@@ -667,9 +682,14 @@ func Classify(status int, body string) ErrKind {
 
 func classifyResponse(status int, body string, signals errorSignals, headers http.Header) ErrKind {
 	if kind := signals.authKind(status, headers); kind != ErrNone {
+		// A timed-out request can carry an old authentication envelope. Stop
+		// this request, but do not count it as a decision on the live session.
+		if status == http.StatusRequestTimeout {
+			return ErrAuthGateway
+		}
 		return kind
 	}
-	if signals.code == modelRateLimitCode {
+	if signals.code == modelRateLimitCode || signals.code == "14024" {
 		return ErrSoftRate
 	}
 	// 11102「该后端无此模型」须最先判：它是「模型在后端不存在」的确定性答复，语义比
@@ -685,9 +705,24 @@ func classifyResponse(status int, body string, signals errorSignals, headers htt
 		return ErrHardCredit
 	}
 	lower := strings.ToLower(body)
-	// 渠道校验单独识别，防止误禁用账号，调用方收到拒绝后停止派发。
-	if IsChannelCheck(body) {
-		return ErrAccountFault
+	// 同一业务码可能是渠道校验、内容策略或仅说明本次请求被拦截。
+	// 保留既有分类，但不能因通用拒绝文案换号重发或标记账号故障。
+	if status == http.StatusBadRequest || status == http.StatusForbidden || status >= 200 && status < 300 {
+		if signals.channelCode != "" {
+			return ErrAccountFault
+		}
+		if signals.contentCode != "" {
+			return ErrContentBlocked
+		}
+		if signals.requestCode != "" {
+			if strings.Contains(signals.text, "conversation id missing") {
+				return ErrAccountFault
+			}
+			if contentBlockedRule.hit(signals.text, signals.text) {
+				return ErrContentBlocked
+			}
+			return ErrClient
+		}
 	}
 	if accountFaultRule.hit(body, lower) {
 		return ErrAccountFault
@@ -702,6 +737,14 @@ func classifyResponse(status int, body string, signals errorSignals, headers htt
 	// 通用 429 兜底之前（issue #416）。只认 429，200 + 6020 文案不改变分类。
 	if status == http.StatusTooManyRequests && IsUpstreamQueue(body) {
 		return ErrUpstreamQueue
+	}
+	// #617 的 14003 同时带有通用的 "too many requests" 和明确的模型繁忙提示。
+	// 只在同一错误节点提供两项证据时缩小等待范围，不按请求标识或正文猜测。
+	if (status >= 200 && status < 300 || status == http.StatusBadRequest || status == http.StatusTooManyRequests) &&
+		signals.modelBusy && !signals.otherCode && signals.authKind(http.StatusBadRequest, nil) == ErrNone &&
+		!hardRule.hit(signals.text, signals.text) && !strings.Contains(signals.text, "积分耗尽") &&
+		!strings.Contains(signals.text, "account banned") {
+		return ErrModelBusy
 	}
 	// status==429 先于 hardRule（fork-scan-absorb T-3）：限流响应 body
 	// 高频携带 "quota exceeded"/"额度不足" 等跨两界措辞，hardRule 先判会误归
@@ -1489,13 +1532,7 @@ func IsUpstreamRestriction(body string) bool {
 
 // IsChannelCheck 同时核对业务码和渠道校验措辞，避免混淆同码内容审核。
 func IsChannelCheck(body string) bool {
-	lower := strings.ToLower(body)
-	if !codeMarker(lower, "11128") && !codeMarker(lower, "11-128") {
-		return false
-	}
-	return strings.Contains(body, "渠道校验") ||
-		strings.Contains(lower, "channel verification") ||
-		strings.Contains(lower, "official client")
+	return readErrorSignals(body).channelCode != ""
 }
 
 // ChatStream 发 chat 请求并返回原始 SSE body 流（调用方负责 Close）。
@@ -1626,7 +1663,7 @@ func (c *Client) chatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 			if StopAuthDispatch(ue.Kind) {
 				return nil, resp.StatusCode, []byte(ue.Msg), ue
 			}
-			if ue.gatewayPage {
+			if ue.gatewayPage || ue.Kind == ErrModelBusy {
 				raw = []byte(ue.Msg)
 			} else if SafeErrorBody(string(raw)) != string(raw) {
 				raw = []byte(ue.RedactedBody())
@@ -1649,7 +1686,11 @@ func (c *Client) chatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 			}
 			return nil, resp.StatusCode, raw, ue
 		}
-		return monitorBody(resp.Body, c.IdleTimeout, cancel), resp.StatusCode, nil, nil
+		body := monitorBody(resp.Body, c.IdleTimeout, cancel)
+		if wait, ok := ParseRetryAfter(resp.Header); ok {
+			body = &chatRetryBody{body, wait}
+		}
+		return body, resp.StatusCode, nil, nil
 	}
 }
 

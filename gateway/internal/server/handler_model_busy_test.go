@@ -2,39 +2,33 @@ package server
 
 import (
 	"testing"
-	"time"
 
 	"workbuddy2api/internal/auth"
 	"workbuddy2api/internal/pool"
 	"workbuddy2api/internal/upstream"
 )
 
-func TestApplyErrorPolicyModelBusy14003OnlyCoolsModel(t *testing.T) {
+func TestApplyErrorPolicyModelPool14024OnlyCoolsModel(t *testing.T) {
 	p := pool.New("")
-	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", Domain: "www.workbuddy.ai"})
-	h := &Handler{cfg: Config{Pool: p, SoftCooldown: 10 * time.Minute}}
+	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	h := NewHandler(Config{Pool: p, Upstream: upstream.New()})
 
-	body := `{"code":14003,"msg":"too many requests","displayMsg":{"zh":"模型繁忙，请换模型或稍后重试"}}`
-	h.applyErrorPolicy("u1", upstream.ErrSoftRate, body, "global:kimi-k3.2-flash", nil)
-
-	// 账号级不应进入冷却，其他模型应仍可选中。
-	if picked := p.Pick("global:hy4flash"); picked == nil || picked.UID != "u1" {
-		t.Fatalf("other model should stay selectable after 14003, got=%v", picked)
+	body := `{"code":14024,"msg":"UsageLimitExceededModelPool"}`
+	uerr := upstream.HTTPError(429, nil, body)
+	if uerr == nil || uerr.Kind != upstream.ErrSoftRate {
+		t.Fatalf("expected ErrSoftRate for 14024, got %+v", uerr)
 	}
-	// 被 14003 命中的模型应处于模型级短冷却，状态里记录 "14003 model busy"。
-	sts := p.List()
+	h.applyErrorPolicy("u1", uerr.Kind, body, "glm-5.2", uerr)
+
+	sts := p.StatusSnapshot().Accounts
 	if len(sts) != 1 {
-		t.Fatalf("list len=%d want 1", len(sts))
+		t.Fatalf("expected 1 status, got %d", len(sts))
 	}
-	if sts[0].Cooling {
-		t.Errorf("account-level Cooling should be false on 14003")
+	st := sts[0]
+	if st.Cooling {
+		t.Fatalf("account-level Cooling should be false on 14024")
 	}
-	if len(sts[0].RateLimitedModels) != 1 || sts[0].RateLimitedModels[0].Model != "global:kimi-k3.2-flash" ||
-		sts[0].RateLimitedModels[0].Reason != "14003 model busy" {
-		t.Fatalf("unexpected rate_limited_models: %+v", sts[0].RateLimitedModels)
-	}
-	rem := time.Until(sts[0].RateLimitedModels[0].Until)
-	if rem <= 0 || rem > 35*time.Second {
-		t.Errorf("14003 cooldown duration=%s want ~30s", rem)
+	if len(st.RateLimitedModels) != 1 || st.RateLimitedModels[0].Model != "glm-5.2" {
+		t.Fatalf("unexpected rate_limited_models: %+v", st.RateLimitedModels)
 	}
 }

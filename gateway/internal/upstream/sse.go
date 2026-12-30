@@ -15,6 +15,39 @@ import (
 	"workbuddy2api/internal/session"
 )
 
+// HTTP 200 的 SSE 也可能带 Retry-After。只保留经校验的秒数，不持有响应头，
+// 仅在后续读到明确的限流、排队或模型繁忙错误帧时应用。
+type chatRetryBody struct {
+	io.ReadCloser
+	wait time.Duration
+}
+
+// ChatRetryAfter 在将响应交给统计读取器前取得上游等待时间。
+func ChatRetryAfter(r io.Reader) time.Duration {
+	if body, ok := r.(*chatRetryBody); ok {
+		return body.wait
+	}
+	return 0
+}
+
+func (frame *chatEvent) applyRetryHeader(wait time.Duration) {
+	e := frame.failure
+	if e == nil || !e.Kind.Throttled() {
+		return
+	}
+	if wait > 0 && wait <= MaxRetryAfter {
+		e.RetryAfter = wait
+	}
+	if e.Kind == ErrModelBusy || e.Kind == ErrSoftRate && e.Code == "14003" {
+		e.Msg = e.RedactedBody()
+		frame.data = e.Msg
+	} else if e.RetryAfter > 0 && e.RetryAfter <= MaxRetryAfter {
+		// 只发一个可信等待值。原帧的 retry_policy 可能给出不同时间，
+		// 也可能带上其他请求的标识。内部仍保留原错误用于模型冷却判断。
+		frame.data = e.RedactedBody()
+	}
+}
+
 // errEmptyStream 上游返回 200 但没有有效 SSE 数据帧（空流/只有注释/[DONE]）。
 // 用哨兵错误替代裸 fmt.Errorf：StreamHint 的调用方（handler 流式路径）需要区分
 // 「上游空流」与「客户端断连写失败」——空流是上游缺陷，应记 502 观测；写失败是
@@ -161,6 +194,7 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 			return nil, err
 		}
 		if frame.failure != nil {
+			frame.applyRetryHeader(ChatRetryAfter(r))
 			return nil, frame.failure
 		}
 		if frame.data == "[DONE]" {
@@ -597,11 +631,15 @@ func Stream(w http.ResponseWriter, r io.Reader) error {
 	return StreamHint(w, r, nil)
 }
 
-// StreamHint 同 Stream，但上游 error 帧透出前把 hintFn(payload) 的返回值写入
-// error.gateway_hint。hintFn 为 nil 或返回空串 → 原样透传（零改写）。
-// 空流兜底 error 帧（"empty upstream stream"）不带 hint（网关本地故障形态
-// 未覆盖，不编造）。
+// StreamHint 遇到明确的请求级拒绝只发一帧错误并终止，其他错误保持原有 [DONE] 收尾，
+// 并返回 *Error 供调用方登记失败。hintFn 只接收经脱敏的错误帧。
 func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, opts ...StreamOption) error {
+	return StreamWithFirstError(w, r, ChatRetryAfter(r), hintFn, nil, opts...)
+}
+
+// StreamWithFirstError 允许调用方在首个事件就是明确错误时，直接写入带状态码的
+// HTTP 响应。返回 true 表示已写回，仍向调用方返回原始分类。心跳也算已开流。
+func StreamWithFirstError(w http.ResponseWriter, r io.Reader, retryAfter time.Duration, hintFn func(string) string, firstError func(*Error) bool, opts ...StreamOption) error {
 	var o streamOptions
 	for _, opt := range opts {
 		if opt != nil {
@@ -753,6 +791,7 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 
 	br := bufio.NewReaderSize(r, 64*1024)
 	validFrames := 0
+	first := true
 	// 首帧心跳：只在尚未写出任何上游内容帧（validFrames==0）的窗口内启用。
 	// 心跳注释写在本协程，辅助协程只负责阻塞读行（一问一答），首帧一到即交还直接读。
 	var hb *headHeartbeat
@@ -764,6 +803,7 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	readLine := func() (string, error) {
 		if hb != nil {
 			return hb.readLine(func() {
+				first = false
 				if _, werr := io.WriteString(w, ": keepalive\n\n"); werr != nil {
 					// 客户端在首帧前已断开：记错并让 readLine 尽快返回。
 					hbWriteErr = werr
@@ -821,7 +861,18 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 				for _, part := range SplitConcatenatedJSON(payload) {
 					f := parsePart(part)
 					if f.failure != nil {
+						f.applyRetryHeader(retryAfter)
+						if first && firstError != nil && firstError(f.failure) {
+							return f.failure
+						}
+						first = false
 						p := f.data
+						if f.failure.RequestRejected() {
+							if werr := writeRaw(p); werr != nil {
+								return errors.Join(f.failure, werr)
+							}
+							return f.failure
+						}
 						if hint := frameGatewayHint(hintFn, p); hint != "" {
 							p = attachHintToErrorFrame(p, hint)
 						}
@@ -833,6 +884,7 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 						}
 						return f.failure
 					}
+					first = false
 					n, werr := writeFrame(f)
 					if werr != nil {
 						return werr
@@ -865,6 +917,13 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 			sawDone = true
 			break
 		}
+		if frame.failure != nil {
+			frame.applyRetryHeader(retryAfter)
+			if first && firstError != nil && firstError(frame.failure) {
+				return frame.failure
+			}
+		}
+		first = false
 		if frame.comment {
 			// 保留心跳，不回传上游注释中可能出现的凭据。
 			if _, werr := io.WriteString(w, ": ping\n\n"); werr != nil {
@@ -877,6 +936,13 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		}
 		if frame.failure != nil {
 			payload := frame.data
+			if frame.failure.RequestRejected() {
+				// 上游已明确拒绝，禁止追加建议重试的提示或成功收尾。
+				if werr := writeRaw(payload); werr != nil {
+					return errors.Join(frame.failure, werr)
+				}
+				return frame.failure
+			}
 			if hint := frameGatewayHint(hintFn, payload); hint != "" {
 				payload = attachHintToErrorFrame(payload, hint)
 			}

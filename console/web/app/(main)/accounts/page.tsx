@@ -51,7 +51,9 @@ import type {
   UpstreamEndpoint,
   UpstreamStatus,
 } from '@/lib/types';
-import {expiryBarPercent, expiryVisual, fmtAgo, fmtDateTime, fmtNumber, fmtRemain} from '@/lib/format';
+import {
+  expiryBarPercent, expiryVisual, fmtAgo, fmtCreditAmount, fmtCreditDetail, fmtDateTime, fmtNumber, fmtRemain,
+} from '@/lib/format';
 import {
   AVAILABILITY_GROUPS,
   accountBalance,
@@ -72,8 +74,10 @@ import {
   disabledReasonText,
   isDegraded,
   mergePoolStatus,
+  manualCoolingUntil,
   rateLimitedModels,
   sessionInvalid,
+  upstreamStatusIssue,
   updateLiveCredits,
 } from '@/lib/account-status';
 import {
@@ -99,8 +103,11 @@ import {ConfirmDialog} from '@/components/common/layout/ConfirmDialog';
 import {LoadError} from '@/components/common/states/LoadError';
 import {SkeletonBar} from '@/components/common/states/SkeletonBar';
 import {AddAccountDialog, type ReloginTarget} from '@/components/common/accounts/AddAccountDialog';
+import {AccountProxyOptions} from '@/components/common/accounts/AccountProxyOptions';
+import {groupAccountProxies} from '@/lib/account-proxy-groups';
 import {UploadAccountsButton} from '@/components/common/accounts/UploadAccountsButton';
 import {CreditCountdown} from '@/components/common/accounts/CreditCountdown';
+import {CreditBalanceDetails} from '@/components/common/accounts/CreditBalanceDetails';
 import {AccountInviteButton} from '@/components/common/accounts/AccountInviteButton';
 import {CheckinStatusButton} from '@/components/common/accounts/CheckinStatusButton';
 import {OfficialUsageButton} from '@/components/common/accounts/OfficialUsageButton';
@@ -155,7 +162,7 @@ type PageSize = (typeof PAGE_SIZE_OPTIONS)[number];
 const DEFAULT_PAGE_SIZE: PageSize = PAGE_SIZE_OPTIONS[0];
 const EMPTY_GROUPS: UpstreamEndpoint[] = [];
 const PAGE_SIZE_STORAGE_KEY = 'wb.accounts.page-size';
-type BalanceMeta = CreditsMeta & {restrictedUntil?: number};
+type BalanceMeta = CreditsMeta & {restrictedUntil?: number; lastConfirmed?: number};
 // 与服务端 credits.TTL_SECONDS 一致。在已有的账号列表刷新上清理临时限制。
 const CREDIT_RESTRICTION_MS = 60_000;
 
@@ -206,6 +213,8 @@ export default function AccountsPage() {
   const [confirmingLogins, setConfirmingLogins] = useState(new Map<string, symbol | null>());
   const [queueOpen, setQueueOpen] = useState(false);
   const [proxyRoutes, setProxyRoutes] = useState<string[] | null>(null);
+  const [proxyRegions, setProxyRegions] = useState<Record<string, string>>();
+  const proxyGroups = useMemo(() => groupAccountProxies(proxyRoutes ?? [], proxyRegions), [proxyRoutes, proxyRegions]);
   // 备注编辑（issue #67）：记的是**哪个账号**而不是布尔——弹窗要以该账号当前的
   // 备注为初值，否则会拿上一个账号的内容去保存。
   const [noteTarget, setNoteTarget] = useState<Account | null>(null);
@@ -336,7 +345,22 @@ export default function AccountsPage() {
       return next;
     }
     setLiveCredits((prev) => merge(prev, balances));
-    setCreditsMeta((prev) => merge(prev, meta));
+    setCreditsMeta((prev) => {
+      const next: Record<string, BalanceMeta> = merge(prev, meta);
+      for (const [uid, item] of Object.entries(data.meta ?? {})) {
+        if (pending?.has(uid) || !item?.account_revision || item.auth_status) continue;
+        const old = prev[uid];
+        if (Object.hasOwn(balances, uid) && item.credit_checked_at) {
+          next[uid] = {...item, lastConfirmed: balances[uid]};
+        } else if (item.credit_query_failed && old?.account_revision === item.account_revision &&
+            old.credit_checked_at && old.lastConfirmed !== undefined) {
+          // 只保留同一会话的展示值。续期、重登、受限、主动清空及无限额都不沿用。
+          next[uid] = {...item, credit_checked_at: old.credit_checked_at,
+            credit_breakdown: old.credit_breakdown, lastConfirmed: old.lastConfirmed, expiries: []};
+        }
+      }
+      return next;
+    });
   }, []);
 
   const resetBalances = useCallback((uids: string[]) => {
@@ -366,9 +390,7 @@ export default function AccountsPage() {
    * 单独一个 hook：它失败时账号列表仍然是好的，只是每个号的状态只能标成「未知」
    * （`mergePoolStatus` 的既定行为，见 lib/account-status 的注释——刻意不标「未加载」，
    * 那会把「连不上上游」误报成「账号文件坏了」）。所以它**不该**把整页判成失败，
-   * 但也不能像原来那样静默：由 `upstreamFailed` 挂一条行内说明。
-   *
-   * 原实现这里是 `if (upRes.status === 'fulfilled')` —— 没有 else，失败完全无声。
+   * 请求失败、状态接口明确未连接和账号文件尚未同步都需要单独说明。
    */
   const poolStatus = useAsyncAll({upstream: () => upstreamApi.status(groupId)}, [groupId]);
 
@@ -676,7 +698,7 @@ export default function AccountsPage() {
     const addr = String(cur.base_url || '').trim();
     return addr !== '' && addr === String(def.base_url || '').trim();
   }, [groupId, groups, values.pool?.local_group_pool]);
-  const localSingle = sharedInstance ? groups.find((g) => g.id === groupId)?.local_single_account : undefined;
+  const localSingle = sharedInstance ? groups.find((g) => g.id === groupId)?.local_single_account === true : undefined;
 
   /**
    * 按当前版本过滤。
@@ -691,6 +713,8 @@ export default function AccountsPage() {
   );
   const routable = useMemo(() => visible.filter((a) =>
     !isRealmUnavailable(a) && !isAccountAmbiguous(a) && !confirmingLogins.has(a.uid)), [visible, confirmingLogins]);
+  const statusIssue = useMemo(() => poolStatus.isInitialLoading ? null : upstreamStatusIssue(upstream, routable),
+    [poolStatus.isInitialLoading, upstream, routable]);
   useEffect(() => {
     if (taskTarget && !routable.some((a) => accountSessionKey(a) === accountSessionKey(taskTarget))) {
       setTaskTarget(null);
@@ -1021,6 +1045,8 @@ export default function AccountsPage() {
         ok?: boolean;
         credits?: number | null;
         expiries?: CreditExpiry[];
+        credit_breakdown?: CreditsMeta['credit_breakdown'];
+        credit_checked_at?: number;
       };
       if (res.status === 'credit_reserve') {
         notify.info(t('accounts.probeStatusCreditReserve'), t('accounts.probeCreditReserveHint'));
@@ -1037,7 +1063,8 @@ export default function AccountsPage() {
           applyCredits({
             credits: {[uid]: res.credits},
             meta: {[uid]: {account_revision: account.account_revision, cached: false,
-              cache_age: null, expiries: res.expiries ?? []}},
+              cache_age: null, expiries: res.expiries ?? [], credit_breakdown: res.credit_breakdown,
+              credit_checked_at: res.credit_checked_at}},
           }, false);
         } else {
           resetBalances([uid]);
@@ -1293,7 +1320,7 @@ export default function AccountsPage() {
         <Badge
           variant="secondary"
           className="rounded-full text-muted-foreground"
-          title={t('accounts.badgeUnknownTitle')}
+          title={t(availabilityTitleKey(tier, a) ?? 'accounts.badgeUnknownTitle')}
         >
           {label}
         </Badge>
@@ -1302,7 +1329,8 @@ export default function AccountsPage() {
     if (tier === 'cooling') {
       // 带上「还要等多久」：只写「冷却中」的话用户不知道是几秒还是几小时，
       // 只能反复刷新碰运气。剩余时间是上游状态机给的权威值。
-      const secs = a.cool_remaining_sec;
+      const until = manualCoolingUntil(a);
+      const secs = Math.max(a.cool_remaining_sec ?? 0, until ? Math.ceil((until - Date.now()) / 1000) : 0);
       const left = typeof secs === 'number' && secs > 0 ? fmtRemain(secs) : '';
       // 按**原因**分组展示：上游两类条目的含义完全不同，混在一起会误导——
       //   6004  → 这个模型被限流了（等一会儿就好）
@@ -1317,6 +1345,7 @@ export default function AccountsPage() {
       }
       const reasonKey = availabilityTitleKey(tier, a);
       const tip = [
+        until ? t('accounts.coolingDeadline', {time: fmtDateTime(until)}) : '',
         reasonKey ? t(reasonKey) : '',
         // 降权要**排在剩余时间前面**：它是「为什么在冷却」的答案，而剩余时间
         // 只是「还要等多久」。先给原因，用户才知道该等还是该去查这个号。
@@ -1442,8 +1471,13 @@ export default function AccountsPage() {
     if (sessionInvalid(a) || isAccountAmbiguous(a) || confirmingLogins.has(a.uid)) {
       return <span className="text-xs text-muted-foreground">—</span>;
     }
-    const live = creditMatchesAccount(a, creditsMeta[a.uid]) ? liveCredits[a.uid] : undefined;
-    const value = accountBalance(a, liveCredits);
+    const matches = creditMatchesAccount(a, creditsMeta[a.uid]);
+    const meta = matches ? creditsMeta[a.uid] : undefined;
+    const live = matches ? liveCredits[a.uid] : undefined;
+    const last = live === undefined && !isRealmUnavailable(a) && meta?.credit_query_failed &&
+      (meta.credit_checked_at ?? 0) >= (a.credit_checked_at ?? 0) ? meta.lastConfirmed : undefined;
+    const history = last !== undefined;
+    const value = accountBalance(a, history ? {[a.uid]: last} : liveCredits);
     const usage = canViewGroupUsage && !isRealmUnavailable(a) && a.file && (
       <OfficialUsageButton
         key={JSON.stringify([groupId, accountSessionKey(a)])}
@@ -1460,8 +1494,11 @@ export default function AccountsPage() {
         </span>
       );
     }
-    const meta = creditsMeta[a.uid];
     const fromSnapshot = isRealmUnavailable(a) || live === undefined;
+    // 列表缓存仅在当前账号文件仍匹配时带有核对时间。不能给网关快照套上实时明细。
+    const previous = history || (fromSnapshot && !isRealmUnavailable(a) && !!a.account_revision &&
+      !!a.credit_checked_at && a.credits === value);
+    const details = history || !fromSnapshot ? meta : previous ? a : undefined;
     const tone = fromSnapshot
       ? 'text-muted-foreground'
       : value <= 0
@@ -1471,17 +1508,21 @@ export default function AccountsPage() {
           : 'text-foreground';
     return (
       // 余额与来源放在首行，到期提示固定放在下方并左对齐。
-      <span className="inline-flex max-w-full flex-col items-start gap-1.5">
-        <span className="inline-flex max-w-full flex-wrap items-center gap-1.5">
-          <span className={`text-xs font-medium tabular-nums ${tone}`} title={t('accounts.creditsTitle')}>
-            {fmtNumber(value)}
-          </span>
+      <span className="inline-flex min-w-0 max-w-full flex-col items-start gap-1.5">
+        <span className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
+          <CreditBalanceDetails key={JSON.stringify(['balance', groupId, accountSessionKey(a), fromSnapshot])}
+            value={value} meta={details} history={previous}>
+            <span className={`min-w-0 text-xs font-medium tabular-nums whitespace-normal [overflow-wrap:anywhere] ${tone}`}
+              title={`${t('accounts.creditsTitle')}\n${fmtCreditDetail(value)}`}>
+              {fmtCreditAmount(value)}
+            </span>
+          </CreditBalanceDetails>
           {fromSnapshot ? (
             <span
               className="rounded-full bg-muted px-1.5 py-0.5 text-[11px] leading-3 text-muted-foreground"
-              title={t('accounts.snapshotTitle')}
+              title={previous ? fmtDateTime(details?.credit_checked_at) : t('accounts.snapshotTitle')}
             >
-              {t('accounts.snapshot')}
+              {previous ? t('accounts.creditDetails.previous') : t('accounts.snapshot')}
             </span>
           ) : (
             meta &&
@@ -1527,7 +1568,7 @@ export default function AccountsPage() {
         <div className="flex max-w-full flex-wrap items-center gap-x-2">
           {canRead && (
             <button type="button" aria-haspopup="dialog"
-              className="inline-flex min-h-7 items-center gap-1 rounded-sm text-xs text-muted-foreground hover:text-primary hover:underline focus-visible:outline-2 focus-visible:outline-ring"
+              className="inline-flex min-h-7 max-w-full items-center gap-1 rounded-sm text-start text-xs whitespace-normal text-muted-foreground hover:text-primary hover:underline focus-visible:outline-2 focus-visible:outline-ring"
               title={t('creditFlow.title')}
               onClick={event => setFlowTarget({key: accountSessionKey(a), trigger: event.currentTarget})}>
               <ListOrdered aria-hidden className="size-3.5 shrink-0" />
@@ -1562,7 +1603,9 @@ export default function AccountsPage() {
   useEffect(() => {
     let active = true;
     accountApi.proxies().then((data) => {
-      if (active) setProxyRoutes(data.routes);
+      if (!active) return;
+      setProxyRoutes(data.routes);
+      setProxyRegions(data.regions);
     }).catch((error) => { if (active) notify.err(errText(error)); });
     return () => { active = false; };
   }, []);
@@ -1602,9 +1645,9 @@ export default function AccountsPage() {
         <SelectContent>
           <SelectItem value="default">{t('accounts.proxyDirect')}</SelectItem>
           <SelectItem value="__direct__">{t('accounts.proxyDirectOnly')}</SelectItem>
-          {a.proxy && !(proxyRoutes ?? []).includes(a.proxy) &&
+          {!direct && a.proxy && !(proxyRoutes ?? []).includes(a.proxy) &&
             <SelectItem value={`route:${a.proxy}`}>{a.proxy} ({t('accounts.proxyMissing')})</SelectItem>}
-          {(proxyRoutes ?? []).map((route) => <SelectItem key={route} value={`route:${route}`}>{route}</SelectItem>)}
+          <AccountProxyOptions groups={proxyGroups} />
         </SelectContent>
       </Select>
     );
@@ -1615,7 +1658,7 @@ export default function AccountsPage() {
       return <span className="text-xs text-muted-foreground">{t('accounts.sessionInvalid')}</span>;
     }
     if (a.expires_at <= 0) {
-      return <div className="w-[150px] text-[11px] text-muted-foreground">{t('metric.unknown')}</div>;
+      return <div className="w-[150px] max-w-full text-[11px] whitespace-normal text-muted-foreground">{t('metric.unknown')}</div>;
     }
     const pct = expiryBarPercent(a.remain_seconds, a.ttl_seconds);
     const vis = expiryVisual(a.remain_seconds);
@@ -1624,7 +1667,7 @@ export default function AccountsPage() {
     // 补一行签发时间（≈ 最近一次刷新）才能区分——后者是保活没覆盖到的隐患账号。
     const issued = a.issued_at ?? null;
     return (
-      <div className="w-[150px]">
+      <div className="w-[150px] max-w-full whitespace-normal">
         <div className={`mb-1 text-[11px] font-medium tabular-nums ${vis.textClass}`}>
           {fmtRemain(a.remain_seconds)}
         </div>
@@ -1671,6 +1714,7 @@ export default function AccountsPage() {
     // 测试 / 刷新 Token 这些操作仍然可用、也必须仍然可见——否则用户会以为
     // 「停用把签到也停了」，正好把这条路与改名那条的区别抹掉了。
     const viaBit = a.manual_disabled === true;
+    const timedHold = manualCoolingUntil(a) !== null;
     // 上游**系统自动禁用**（12153 连败 / 11140 被封）：也不在选号池里
     // （`healthy()` 直接 false），但 `manual_disabled` 是 false。
     const autoDisabled = a.disabled === true;
@@ -1693,8 +1737,7 @@ export default function AccountsPage() {
     const hasClearableState =
       a.cooling === true ||
       rateLimitedModels(a).length > 0 ||
-      (a.manual_disabled === true &&
-        Boolean(a.manual_reason && a.manual_reason.startsWith('手动冷却')));
+      timedHold;
     // 手机卡片宽度只有 260–300px，必须换行（否则最右侧的停用/删除被裁掉）。
     // 桌面操作列 330px 定宽本按 10 个图标单行设计；新增「桌面端切换/切回」后
     // 最多 11 个，单行放不下会挤压前面图标 —— 统一允许 flex-wrap：屏幕放不下
@@ -1850,9 +1893,9 @@ export default function AccountsPage() {
             size="icon"
             className={
               'h-7 w-7 rounded-md ' +
-              (a.cooling ? 'text-sky-600 hover:text-sky-700 dark:text-sky-400' : 'text-sky-500 hover:text-sky-600')
+              (a.cooling || timedHold ? 'text-sky-600 hover:text-sky-700 dark:text-sky-400' : 'text-sky-500 hover:text-sky-600')
             }
-            title={a.cooling ? t('accounts.adjustCooling') : t('accounts.forceCooling')}
+            title={a.cooling || timedHold ? t('accounts.adjustCooling') : t('accounts.forceCooling')}
             disabled={busy}
             onClick={() => setCoolingTarget(a)}
           >
@@ -1890,7 +1933,8 @@ export default function AccountsPage() {
             <QrCode className="h-3.5 w-3.5" />
           </Button>
         )}
-        <Button
+        {/* 手动冷却由专用的调整、解除操作管理，普通启用会同时操作独立的系统停用位。 */}
+        {!timedHold && <Button
           variant="ghost"
           size="icon"
           className={
@@ -1911,7 +1955,7 @@ export default function AccountsPage() {
           )}
         >
           {stopped ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
-        </Button>
+        </Button>}
         {/* 切换到 WorkBuddy 桌面端登录态（fork 新增）：把本账号的 token 写进桌面端
             .info 会话，顶掉桌面端当前登录的号。只改桌面登录态，不动本号池文件。
             · 当前登录账号 + 有备份 → 青色 Undo2（切回）；其它账号 → 紫色 MonitorSmartphone（切换）
@@ -2268,8 +2312,9 @@ export default function AccountsPage() {
       {!isInitialLoading && !isInitialFailed && 'pool' in errors && (
         <LoadError message={t('accounts.refreshFailed')} onRetry={reload} />
       )}
-      {upstreamFailed && (
-        <LoadError message={t('accounts.upstreamStatusFailed')} onRetry={reloadStatus} />
+      {statusIssue && (
+        <LoadError message={t(statusIssue)}
+          onRetry={isRefreshing || poolStatus.isRefreshing ? undefined : heartbeatReload} />
       )}
       {groupsFailed && (
         <LoadError message={t('accounts.groupsFailed')} onRetry={reloadGroups} />
@@ -2562,10 +2607,11 @@ export default function AccountsPage() {
               <TableHead className={(isAdmin ? 'pl-1.5' : 'pl-4') + ' w-[15%] text-[11px] text-muted-foreground'}>{t('accounts.colNickname')}</TableHead>
               <TableHead className="w-[13%] text-[11px] text-muted-foreground">UID</TableHead>
               <TableHead className="w-[13%] text-[11px] text-muted-foreground">{t('accounts.colStatus')}</TableHead>
-              <TableHead className="w-[13%] text-[11px] text-muted-foreground">{t('metric.credits')}</TableHead>
+              {/* 小屏表格让操作按钮分行，给积分数字和到期提示留出完整的列宽。 */}
+              <TableHead className="w-[16%] text-[11px] text-muted-foreground xl:w-[13%]">{t('metric.credits')}</TableHead>
               <TableHead className="w-[12%] text-[11px] text-muted-foreground">{t('accounts.colExpiry')}</TableHead>
               {hasProxyUi && <TableHead className="w-[10%] text-[11px] text-muted-foreground">{t('accounts.proxyLine')}</TableHead>}
-              {isAdmin && <TableHead className="w-[330px] whitespace-nowrap pr-4 text-right text-[11px] text-muted-foreground">{t('accounts.colActions')}</TableHead>}
+              {isAdmin && <TableHead className="w-[25%] whitespace-nowrap pr-4 text-right text-[11px] text-muted-foreground xl:w-[330px]">{t('accounts.colActions')}</TableHead>}
             </TableRow>
           </TableHeader>
           <TableBody>

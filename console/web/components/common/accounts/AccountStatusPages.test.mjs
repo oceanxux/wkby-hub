@@ -27,7 +27,9 @@ const sources = {
   '@/lib/format': compile('lib/format.ts'),
   '@/lib/use-now': compile('lib/use-now.ts'),
   '@/lib/probe-batches': compile('lib/probe-batches.ts'),
+  '@/components/common/states/LoadError': compile('components/common/states/LoadError.tsx'),
   '@/components/common/accounts/CreditCountdown': compile('components/common/accounts/CreditCountdown.tsx'),
+  '@/components/common/accounts/CreditBalanceDetails': compile('components/common/accounts/CreditBalanceDetails.tsx'),
   '@/components/common/accounts/ModelProbeDialog': compile('components/common/accounts/ModelProbeDialog.tsx'),
   '@/components/common/settings/SingleAccountField': compile('components/common/settings/SingleAccountField.tsx'),
   '@/components/common/accounts/CheckinStatusButton': compile('components/common/accounts/CheckinStatusButton.tsx'),
@@ -68,7 +70,10 @@ async function mount(t, page, services) {
   });
 
   let heartbeat;
-  const tr = (key, params) => key === 'officialUsage.partial' ? key + ' ' + params.count : key;
+  const tr = (key, params) => key === 'officialUsage.partial' ? key + ' ' + params.count :
+    key === 'activeLimit.assigned' ? `assigned ${params.used}/${params.limit}` :
+    key === 'credit.expiryTipTitle' ? `${key} ${params.total}` :
+    key === 'dashboard.creditsExpiryDaily' ? `${key} ${params.amount}` : key;
   const none = () => null;
   const box = ({children}) => children;
   const blank = new Proxy({}, {get: () => none});
@@ -106,8 +111,8 @@ async function mount(t, page, services) {
     '@/components/animate-ui/radix/dialog': {
       Dialog: box, DialogContent: 'section', DialogHeader: box, DialogFooter: box, DialogTitle: box, DialogDescription: box,
     },
-    '@/components/common/layout/StatCard': {StatCard: ({label, value}) => h('div', {'data-stat': label}, value)},
-    '@/components/common/states/LoadError': {LoadError: ({message}) => h('p', null, message)},
+    '@/components/common/layout/StatCard': {StatCard: ({label, value, hint}) =>
+      h('div', {'data-stat': label, 'data-hint': hint}, value)},
     '@/components/ui/button': {Button: ({children, title, disabled, onClick, 'aria-label': label}) =>
       h('button', {title, disabled, onClick, 'aria-label': label}, children)},
     '@/components/ui/popover': {
@@ -133,6 +138,74 @@ const checkinServices = {
   list: async () => ({accounts: [{...account, checkin_today: 1770000000}]}),
   credits: async () => credit(22), status: async () => status,
 };
+
+test('status failure with live credits reports a safe cause and retries only the two status reads', async t => {
+  let snapshot = status;
+  let reads = 0, polls = 0, bills = 0;
+  const heartbeat = await mount(t, 'accounts', {
+    isAdmin: false,
+    list: async () => { reads++; return {accounts: [account]}; },
+    status: async () => { polls++; return snapshot; },
+    credits: async () => { bills++; return credit(3746.89); },
+  });
+  const row = () => document.querySelector('tbody tr[data-uid="account-A"]');
+  assert.match(row().textContent, /accounts.badgeOnline/);
+  snapshot = {connected: false, status_error: 'unauthorized', error: 'private-message'};
+  await heartbeat();
+  assert.match(row().textContent, /accounts.badgeUnknown/);
+  assert.match(row().textContent, /3,746\.89accounts.live/);
+  assert.doesNotMatch(document.body.textContent, /private-message|accounts.badgeOnline|accounts.badgeNotLoaded/);
+  const warning = [...document.querySelectorAll('[role="status"]')]
+    .find(e => e.textContent.includes('accounts.upstreamUnauthorized'));
+  assert.ok(warning);
+  const previous = [reads, polls, bills];
+  snapshot = status;
+  await act(async () => warning.querySelector('button').click());
+  assert.deepEqual([reads, polls, bills], [previous[0] + 1, previous[1] + 1, previous[2]]);
+  assert.match(row().textContent, /accounts.badgeOnline/);
+  assert.doesNotMatch(document.body.textContent, /accounts.upstreamUnauthorized|accounts.badgeUnknown/);
+});
+
+test('session mismatch, missing status, explicit empty pool and a recovered account stay distinct', async t => {
+  let snapshot = {connected: true, accounts: [{uid: account.uid, refresh_succeeded_at: 90}]};
+  const heartbeat = await mount(t, 'accounts', {
+    list: async () => ({accounts: [{...account, refresh_succeeded_at: 100}]}),
+    status: async () => snapshot, credits: async () => credit(22),
+  });
+  const row = () => document.querySelector('tbody tr[data-uid="account-A"]');
+  assert.match(document.body.textContent, /accounts.upstreamSessionMismatch/);
+  assert.ok(row().querySelector('[title="accounts.upstreamSessionMismatch"]'));
+  for (const [result, reason] of [
+    [{connected: true}, 'upstreamIncomplete'],
+    [{connected: true, accounts: [null]}, 'upstreamIncomplete'],
+    [{connected: false, error: 'private-message'}, 'upstreamStatusFailed'],
+  ]) {
+    snapshot = result;
+    await heartbeat();
+    assert.ok(document.body.textContent.includes('accounts.' + reason));
+    assert.match(row().textContent, /accounts.badgeUnknown/);
+    assert.doesNotMatch(document.body.textContent, /private-message|accounts.upstreamSessionMismatch/);
+  }
+  snapshot = {connected: true, accounts: []};
+  await heartbeat();
+  assert.match(row().textContent, /accounts.badgeNotLoaded/);
+  assert.doesNotMatch(document.body.textContent, /accounts.upstreamIncomplete|accounts.upstreamStatusFailed/);
+  snapshot = status;
+  await heartbeat();
+  assert.match(row().textContent, /accounts.badgeOnline/);
+});
+
+test('dashboard does not expose remote status errors or count disconnected balances as available', async t => {
+  await mount(t, 'dashboard', {
+    groups: [{id: null, is_default: true, name: 'Default', auth_dir: '/main'}],
+    list: async () => ({accounts: [account]}),
+    status: async () => ({connected: false, status_error: 'timeout', error: 'private-message', accounts: status.accounts}),
+    credits: async () => credit(42),
+  });
+  assert.match(document.body.textContent, /accounts.upstreamTimeout/);
+  assert.doesNotMatch(document.body.textContent, /private-message|accounts.badgeOnline/);
+  assert.match(document.querySelector('[data-stat="dashboard.availableCredits"]').textContent, /^0/);
+});
 const statusButton = () => document.querySelector('tbody [title="checkinStatus.query"]');
 const inspect = () => act(async () => statusButton().click());
 const statusText = () => document.querySelector('aside [role="status"]')?.textContent;
@@ -154,6 +227,107 @@ const withFlow = {
   ...checkinServices,
   list: async () => ({accounts: [{...account, account_revision: flowRevision}]}),
 };
+
+const detailButton = () => document.querySelector('tbody [aria-label="accounts.creditDetails.open"]');
+test('a timed hold keeps the credit details and cooldown actions after the gateway timer was reset', async t => {
+  const timed = {...status.accounts[0], healthy: false, manual_disabled: true, cooling: false,
+    manual_reason: '手动冷却（到期 2099-12-31T23:59:59+00:00）：示例'};
+  await mount(t, 'accounts', {
+    ...withFlow, status: async () => ({...status, accounts: [timed]}),
+    credits: async () => ({credits: {[account.uid]: 70.01}, meta: {[account.uid]: {
+      account_revision: flowRevision, cached: false, credit_checked_at: 1800000000,
+      credit_breakdown: {general: 70.01, frozen: 0},
+    }}}),
+  });
+  const row = document.querySelector('tbody tr[data-uid="account-A"]');
+  assert.match(row.textContent, /accounts.badgeCooling/);
+  assert.ok(row.querySelector('[title="accounts.adjustCooling"]'));
+  assert.equal(row.querySelector('[title="accounts.enableTitle"]'), null);
+  await act(async () => detailButton().click());
+  assert.match(row.textContent, /creditDetails.general70\.01/);
+});
+const detailText = () => document.querySelector('tbody aside')?.textContent;
+const verified = {
+  credit_checked_at: 1800000000,
+  credit_breakdown: {general: 1000.00000001, frozen: 3, plan_base: 900, benefit: 0,
+    plan_bonus: 100.00000001, model_exclusive: 200},
+};
+
+test('balance details preserve exact amounts and leave missing sources absent without another request', async t => {
+  let calls = 0;
+  let revision = flowRevision;
+  const heartbeat = await mount(t, 'accounts', {
+    ...withFlow,
+    list: async () => ({accounts: [{...account, account_revision: revision}]}),
+    credits: async () => {
+      calls++;
+      return {credits: {[account.uid]: 1200.00000001}, meta: {[account.uid]: {
+        cached: true, cache_age: 18, account_revision: flowRevision, ...verified,
+        expiries: [{at: 1, amount: 17}, {at: 2100000000, amount: 200}],
+      }}};
+    },
+  });
+  assert.equal(detailText(), undefined);
+  await act(async () => detailButton().click());
+  assert.match(detailText(), /balance1,200\.00000001.*general1,000\.00000001.*frozen3/);
+  assert.match(detailText(), /plan_base900.*plan_bonus100\.00000001.*benefit0.*model_exclusive200.*exclusiveHint/);
+  assert.match(detailText(), /creditDetails.next.*creditDetails.checked/);
+  assert.doesNotMatch(detailText(), /addon|unconfirmed/);
+  assert.equal(document.querySelectorAll('tbody aside [style*="width"]').length, 3);
+  await act(async () => document.querySelector('tbody aside [aria-label="common.close"]').click());
+  assert.equal(detailText(), undefined);
+  await act(async () => detailButton().click());
+  revision = 'changed';
+  await heartbeat();
+  assert.equal(detailText(), undefined);
+  assert.equal(detailButton(), null);
+  assert.equal(calls, 1);
+});
+
+test('a verified zero and a missing breakdown stay distinct, with no made-up credits', async t => {
+  await mount(t, 'accounts', {...withFlow, credits: async () => ({
+    credits: {[account.uid]: 0}, meta: {[account.uid]: {
+      cached: false, account_revision: flowRevision, credit_checked_at: verified.credit_checked_at,
+    }},
+  })});
+  await act(async () => detailButton().click());
+  assert.match(detailText(), /balance0.*unconfirmed.*checked/);
+  assert.doesNotMatch(detailText(), /general|frozen|plan_base|next/);
+});
+
+test('a matching account cache is historical when the current refresh fails', async t => {
+  await mount(t, 'accounts', {...withFlow,
+    list: async () => ({accounts: [{...account, ...verified, credits: 1200.00000001, account_revision: flowRevision}]}),
+    credits: async () => credit(null),
+  });
+  await act(async () => detailButton().click());
+  assert.match(detailText(), /previous1,200\.00000001.*general1,000\.00000001/);
+  assert.doesNotMatch(document.querySelector('tbody').textContent, /accounts.live|accounts.snapshot/);
+});
+
+test('a failed refresh preserves only this session’s last confirmed amount and time', async t => {
+  let calls = 0;
+  const row = () => document.querySelector('tbody tr[data-uid="account-A"]');
+  const refresh = () => act(async () => row().querySelector('[title="accounts.refreshOneCredits"]').click());
+  await mount(t, 'accounts', {...withFlow, credits: async () => {
+    calls++;
+    return {credits: {[account.uid]: calls === 1 ? 70.01 : null}, meta: {[account.uid]: {
+      account_revision: calls === 3 ? 'replacement' : flowRevision, cached: false,
+      ...(calls === 1 ? {credit_checked_at: 1800000000, credit_breakdown: {general: 70.01}}
+        : {credit_query_failed: true}),
+    }}, failed: calls === 1 ? [] : ['unavailable']};
+  }});
+  assert.match(row().textContent, /70\.01accounts.live/);
+  await refresh();
+  assert.match(row().textContent, /70\.01accounts.creditDetails.previous/);
+  await act(async () => detailButton().click());
+  assert.match(detailText(), /creditDetails.previous70\.01.*general70\.01.*frozenaccounts.creditDetails.notProvided/);
+  assert.doesNotMatch(row().textContent, /accounts.live|expiryTip/);
+  await refresh();
+  assert.equal(detailButton(), null);
+  assert.doesNotMatch(row().textContent, /70\.01|creditDetails.previous/);
+  assert.equal(calls, 3);
+});
 const flowData = {
   day: '2027-01-01', today: '2027-01-01', page: 1, page_size: 30, total: 3,
   income: 20, expense: 0.00000001, net: 19.99999999, ambiguous: true, missing_credit: 1,
@@ -805,6 +979,65 @@ test('the dashboard rejects a different revision’s credit balance and restrict
   assert.doesNotMatch(document.body.textContent, /777accounts.live/);
 });
 
+test('balance labels preserve tiny positive credits, localization and eight-place ledger precision', () => {
+  const fmt = {};
+  let locale = 'en';
+  sources['@/lib/format'](() => ({intlLocale: () => locale}), fmt);
+  for (const [amount, expected] of [
+    [null, '—'], [undefined, '—'], [NaN, '—'], [Infinity, '—'], [0, '0'], [0.00000001, '<0.01'],
+    [0.00999999, '<0.01'], [0.01, '0.01'], [0.1 + 0.2, '0.3'], [0.29 + 0.035, '0.33'],
+    [0.006, '<0.01'], [0.006 + 0.006, '0.01'], [99.99999999, '100'], [100.00000001, '100'],
+    [9999.99999999, '10,000'], [1234.12345678, '1,234.12'],
+  ]) assert.equal(fmt.fmtCreditAmount(amount), expected);
+  assert.equal(fmt.fmtCreditDetail(1234.12345678), '1,234.12345678');
+  locale = 'de';
+  assert.equal(fmt.fmtCreditAmount(0.00000001), '<0,01');
+  assert.equal(fmt.fmtCreditAmount(1234.12345678), '1.234,12');
+});
+
+for (const page of ['accounts', 'dashboard']) {
+  test(`${page} rounds only after grouping, preserves the exact expiry and excludes undated balances`, async t => {
+    const at = (day, hour) => new Date(2026, 11, day, hour).getTime() / 1000;
+    t.mock.method(Date, 'now', () => at(29, 8) * 1000);
+    const response = credit(1098.12745679);
+    const batches = [
+      {at: at(29, 21), amount: 123.12345678}, {at: at(29, 22), amount: 0.004},
+      {at: at(30, 21), amount: 0.00000001}, {at: at(31, 23), amount: 500},
+      {at: at(32, 1), amount: 30}, {at: null, amount: 445},
+    ];
+    response.meta[account.uid].expiries = batches;
+    const original = structuredClone(response);
+    await mount(t, page, {
+      realm: 'global', dailyGroup: true,
+      groups: [{id: null, name: 'main', is_default: true, auth_dir: '/auths'}],
+      list: async () => ({accounts: [{...account, realm: 'global'}]}),
+      status: async () => ({...status, accounts: [{uid: account.uid, realm: 'global'}]}),
+      credits: async () => response,
+    });
+    const host = document.querySelector(page === 'accounts' ? 'tbody' : '[data-stat="dashboard.availableCredits"]');
+    const balance = host.querySelector('span[title$="1,098.12745679"]');
+    assert.equal(balance.textContent, '1,098.13');
+    if (page === 'dashboard') assert.equal(host.dataset.hint, 'dashboard.creditsExpiryDaily 123.13');
+    const badge = host.querySelector('button[title^="credit.expiryTipTitle"]');
+    assert.match(badge.textContent, /^123\.13 · /);
+    assert.match(badge.title, /^credit\.expiryTipTitle 653\.13\n123\.13 · 12\/29\/2026\n<0\.01 · 12\/30\/2026/);
+    assert.match(badge.title, /500 · 12\/31\/2026\n30 · 1\/1\/2027/);
+    assert.doesNotMatch(badge.title, /445|12345678/);
+    await act(async () => badge.click());
+    const total = document.querySelector('aside h3');
+    assert.equal(total.textContent, 'credit.expiryTipTitle 653.13');
+    assert.equal(total.title, '653.12745679');
+    const rows = () => [...document.querySelectorAll('aside li')].map(li => li.lastElementChild);
+    assert.deepEqual(rows().map(el => el.textContent), ['123.13', '<0.01', '500', '30']);
+    assert.equal(rows()[0].title, '123.12745678');
+    await act(async () => [...document.querySelectorAll('aside button')].find(b =>
+      b.textContent === 'credit.expiryByBatch').click());
+    assert.deepEqual(rows().map(el => el.textContent), ['123.12', '<0.01', '<0.01', '500', '30']);
+    assert.deepEqual(rows().map(el => el.title), ['123.12345678', '0.004', '0.00000001', '500', '30']);
+    assert.deepEqual(response, original);
+  });
+}
+
 for (const dailyGroup of [false, true]) {
   test(`dashboard advances without polling or replacing the balance (daily grouping ${dailyGroup})`, async t => {
     const start = new Date(2026, 11, 28, 12).getTime();
@@ -1122,6 +1355,43 @@ test('changing groups shows the local runtime, rejects a late balance and detect
   await heartbeat();
   assert.match(document.body.textContent, /singleAccount.waiting/);
   assert.doesNotMatch(document.body.textContent, /local123/);
+});
+
+test('assignment counts are realm-scoped, shared groups never inherit the upstream fixed limit', async t => {
+  const groups = [
+    {id: null, is_default: true, name: 'Default', auth_dir: '/main'},
+    {id: 3, name: 'Local', auth_dir: '/local', enabled: true, local_group_pool: true},
+  ];
+  const reads = [];
+  await mount(t, 'accounts', {
+    groups, list: async id => ({accounts: [account], local_group_pool: id === 3}),
+    credits: async () => credit(99),
+    status: async id => {
+      reads.push(id);
+      return {...status, single_account: {enabled: false}, active_accounts: {limit: 2, cn: 1, global: 2}};
+    },
+  });
+  assert.match(document.body.textContent, /realm.cnassigned 1\/2/);
+  assert.doesNotMatch(document.body.textContent, /assigned 2\/2/);
+  await act(async () => [...document.querySelectorAll('button')].find(button => button.textContent === 'Local').click());
+  assert.doesNotMatch(document.body.textContent, /assigned \d/);
+  assert.deepEqual(reads, [null, 3]);
+});
+
+test('dashboard displays only counts from compatible upstream groups using existing requests', async t => {
+  const reads = [];
+  await mount(t, 'dashboard', {
+    groups: [1, 2, 3].map(id => ({id, name: 'group-' + id, auth_dir: 'group-' + id, local_group_pool: id === 3})),
+    list: async () => ({accounts: [account]}), credits: async () => credit(25),
+    status: async id => {
+      reads.push(id);
+      return {...status, single_account: {enabled: false},
+        active_accounts: id === 2 ? undefined : {limit: 4, cn: id, global: 4}};
+    },
+  });
+  assert.deepEqual(reads, [1, 2, 3]);
+  assert.match(document.body.textContent, /realm.cnassigned 1\/4/);
+  assert.doesNotMatch(document.body.textContent, /assigned [234]\/4/);
 });
 
 test('empty check-in results and a credentials change drop old balances, even with a pending refresh', async t => {

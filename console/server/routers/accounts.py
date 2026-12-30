@@ -25,7 +25,7 @@ from ..iputil import client_ip
 from ..logsafe import redact_log_text
 from ..services import (
     accountcache, accountorder, accountrisk, checkinstatus, creditqueue, credits as creditsvc, dailyplan, desktopswitch,
-    globalinit, grouppool, modelcatalog, modelpromotions, officialusage, reload, renew, speedhealth, tasklog, taskrun, tencent, wb2api,
+    globalinit, grouppool, modelcatalog, modelpromotions, officialusage, proxyroutes, reload, renew, speedhealth, tasklog, taskrun, tencent, wb2api,
 )
 from ..services.creditreserve import (
     CreditReserveConflict, load_account_json, validate_account_keys, validate_credit_reserve,
@@ -668,8 +668,8 @@ def _group_dir(group: dict) -> Path | None:
     return Path(raw) if raw else None
 
 
-def _account_cache_key(group: dict, base_dir: Path | None) -> tuple:
-    """账号列表缓存的键：分组 + 目录 + **目录 mtime**（issue #444）。
+def _account_cache_key(read: accountcache.Read, base_dir: Path | None) -> tuple:
+    """账号列表缓存的键：分组、网关、鉴权范围、目录和目录 mtime（issue #444、#623）。
 
     mtime 放进键里是为了让「增删账号 / 改名禁用」这类文件动作自动换键，
     不必依赖每条写路径都记得失效缓存——漏一条也只是多一次扫描，不会返回旧列表。
@@ -681,12 +681,79 @@ def _account_cache_key(group: dict, base_dir: Path | None) -> tuple:
             stamp = base_dir.stat().st_mtime_ns
         except OSError:
             stamp = 0
-    return (group.get('id'), str(base_dir or ''), stamp)
+    return (*read.source, stamp)
 
 
 def _invalidate_account_cache(group: dict) -> None:
     """本分组的账号列表缓存作废（写操作收尾统一走这里）。"""
     accountcache.invalidate(group.get('id'))
+
+
+async def _read_pool_status(group: dict, *, read: accountcache.Read | None = None) -> dict:
+    """同一轮的列表和账号状态读取同一份网关响应。重试不沿用失败或残缺的快照。"""
+    return await (read or accountcache.Read(group, upstreamsvc.forward_api_key(group))).live_status()
+
+
+def _pool_signature(status: dict) -> tuple | None:
+    """只比较可能改变身份、可用性和余额的字段。顺序、在途计数和倒计时不影响命中。"""
+    rows = status.get('accounts')
+    if status.get('connected') is not True or not isinstance(rows, list) or status.get('status_error'):
+        return None
+    members = {}
+    for item in rows:
+        if not isinstance(item, dict) or not item.get('uid'):
+            return None
+        identity = str(item['uid']), str(item.get('realm') or '')
+        if identity in members:
+            return None
+        risk = item.get('refresh_risk') or {}
+        if not isinstance(risk, dict):
+            return None
+        # 6004 仅暂停特定模型。保留绝对截止和真实重置时间，忽略网关每秒更新的倒计时。
+        limits = item.get('rate_limited_models')
+        model_limits = frozenset(
+            (m['model'], str(m.get('reason') or ''), str(m.get('until') or ''), str(m.get('reset_at') or ''))
+            for m in limits if isinstance(m, dict) and isinstance(m.get('model'), str)
+        ) if isinstance(limits, list) and limits else None
+        errors, successes = item.get('err_total'), item.get('success_count')
+        never_succeeded = (type(errors) in (int, float) and errors > 0
+                           and (type(successes) not in (int, float) or successes == 0))
+        members[identity] = (
+            item.get('enterprise_id'), item._source if isinstance(item, wb2api.LocalPoolAccount) else None,
+            item.get('refresh_succeeded_at'), item.get('realm_unavailable'), item.get('credits'),
+            item.get('credit_reserve'), item.get('disabled'), item.get('disabled_reason'),
+            item.get('manual_disabled'), item.get('manual_reason'), item.get('cooling'),
+            item.get('cool_reason', item.get('reason')), risk.get('paused'), risk.get('needs_review'),
+            risk.get('until'), model_limits, never_succeeded,
+        )
+    return members, status.get('inactive_auth'), status.get('ambiguous_uids')
+
+
+async def _observe_pool(group: dict, read: accountcache.Read, key: tuple, local: bool) -> tuple[dict, tuple | None]:
+    status = grouppool.group_pool_status(group) if local else await _read_pool_status(group, read=read)
+    signature = _pool_signature(status)
+    if not read.accept(key, signature):
+        # 读取期间账号已被修改，或者更新的请求已完成。旧余额与认证结果均不能交给前端。
+        return {'connected': False, 'status_error': 'unavailable'}, None
+    return status, signature
+
+
+def _current_pool_status(local: list[dict], status: dict) -> bool:
+    # 已通过 _pool_signature 确认名单完整。只要该身份已有明确匹配，旁边的旧副本就不影响缓存。
+    refreshed: dict[tuple[str, str], set[int]] = {}
+    for a in local:
+        if not a.get('disabled_by_panel') and a.get('refresh_succeeded_at') is not None:
+            refreshed.setdefault((a['uid'], a.get('realm') or 'cn'), set()).add(a['refresh_succeeded_at'])
+    for item in status['accounts']:
+        if 'refresh_succeeded_at' not in item:
+            continue
+        uid, version = str(item['uid']), item.get('realm') or ''
+        realms = (version,) if version else ('cn', 'global')
+        for realm in realms:
+            stamps = refreshed.get((uid, realm))
+            if stamps and item['refresh_succeeded_at'] not in stamps:
+                return False
+    return True
 
 
 def _require_dir(group: dict) -> Path:
@@ -747,8 +814,18 @@ def _account_file_operation():
 
 
 @router.get('/proxies')
-def available_proxies(user: dict = Depends(security.current_user)) -> dict:
-    return {'routes': sorted(config.proxy_routes()), 'default': config.DEFAULT_ACCOUNT_PROXY}
+def available_proxies(request: Request, regions: bool = False,
+                      user: dict = Depends(security.current_user)) -> dict:
+    routes = config.proxy_routes()
+    result = {'routes': sorted(routes), 'default': config.DEFAULT_ACCOUNT_PROXY}
+    # 选线路只需要地区。旧客户端、只读用户和 API Token 仍只拿到线路名。
+    if (regions and user.get('role') == 'admin'
+            and getattr(request.state, 'token_id', None) is None):
+        result['regions'] = {
+            name: probe['country'] for name, probe in proxyroutes.health(routes).items()
+            if name in routes and probe.get('ok') and probe.get('country')
+        }
+    return result
 
 
 @router.put('/accounts/{filename}/proxy')
@@ -1097,6 +1174,19 @@ async def account_speed_health_apply(
     return out
 
 
+def _with_credit_metadata(payload: dict, directory: Path | None) -> dict:
+    # 列表缓存不能给积分续期。仅在本次响应中补充同源分类，不修改缓存中的网关快照。
+    if not directory:
+        return payload
+    rows = []
+    for account in payload['accounts']:
+        meta = {}
+        if not _skip_auto_credits(account) and not _credit_risk_pause(account):
+            meta = creditsvc.cached_display(account, directory)
+        rows.append({**account, **meta} if meta else account)
+    return {**payload, 'accounts': rows}
+
+
 @router.get('/accounts')
 async def list_accounts(upstream_id: int | None = Query(None),
                         user: dict = Depends(security.current_user)) -> dict:
@@ -1114,30 +1204,33 @@ async def list_accounts(upstream_id: int | None = Query(None),
     # 短 TTL 缓存（issue #444）：196 个账号时一次完整扫描 + 上游 /status 往返
     # 要几百毫秒到数秒；仪表板首屏与页面切换会重复触发同一份。4 秒内命中直接
     # 返回上一次的响应，数字口径完全一致（见 services/accountcache 的说明）。
-    cache_key = _account_cache_key(group, base_dir)
+    read = accountcache.Read(group, upstreamsvc.forward_api_key(group))
+    cache_key = _account_cache_key(read, base_dir)
     cached = accountcache.get(cache_key)
-    # 上游可自行更换令牌。只有临时标注为受限的文件需要复核，避免缓存误伤新凭据。
+    observed = None
+    if cached is not None and read.pending():
+        # 心跳已开始时，先复用同一份网关读取。内容不变仍可省掉整组文件扫描。
+        observed = await _observe_pool(group, read, cache_key, False)
+        cached = accountcache.get(cache_key) if observed[1] is not None else None
+    # 原地覆盖授权文件不会改变目录时间。命中时复核文件元数据，只有补充积分分类时
+    # 才复核匹配的会话。这里不查询余额。
     if cached is not None:
         items = cached.get('accounts', [])
         dead = creditsvc.session_dead_uids(base_dir) if any(a.get('needs_relogin') for a in items) else set()
         if all((not a.get('needs_relogin') or a['uid'] in dead)
                and (a.get('auth_status') != 'account_restricted' or wb2api.is_account_banned(a)
                     or creditsvc.billing_restricted(a, base_dir))
-               and (not base_dir or not a.get('account_revision') or
-                    not (a.get('needs_relogin') or a.get('auth_status') or a.get('is_expired'))
+               and (not base_dir or not a.get('account_revision')
                     or wb2api.account_revision(base_dir / a['file']) == a['account_revision'])
-               for a in items):
-            return cached
+               for a in items) and accountcache.get(cache_key) is cached:
+            return _with_credit_metadata(cached, base_dir)
+    local_group_pool = upstreamsvc.uses_local_group_pool(group)
+    status, signature = observed or await _observe_pool(group, read, cache_key, local_group_pool)
+    # 等待网关期间有可能完成新登录。在网络请求之后读取文件，避免把旧余额合到旧文件上返回。
     # 没有本地目录的分组**不能**去读默认目录：那会把默认池的账号显示成这个
     # 分组的账号——与「移动时落错目录」是同一类串组错误。列表给空，由
     # manageable 标记让界面说明「该分组未配置本地账号目录」。
     accounts = wb2api.list_auth_accounts(base_dir) if base_dir else []
-    local_group_pool = upstreamsvc.uses_local_group_pool(group)
-    if local_group_pool:
-        status = grouppool.group_pool_status(group)
-    else:
-        status = await wb2api.get_status(base_url=group['base_url'],
-                                         api_key=upstreamsvc.forward_api_key(group))
     wb2api.merge_pool_status(accounts, status, base_dir)
     # 备注随列表一次带回（issue #67）：按 uid 取，没有备注的账号给空串而不是缺字段
     # —— 前端两处视图（手机卡片 / 桌面表格）都直接读它，缺字段会多一处判空。
@@ -1151,12 +1244,13 @@ async def list_accounts(upstream_id: int | None = Query(None),
         a['note'] = notes.get(uid, '')
         a['added_at'] = added_times.get(uid)
         a['checkin_today'] = done_today.get((stored_realm(a), uid))
-    synced = sum(1 for a in accounts if a.get('credits') is not None)
+    synced = sum(1 for a in accounts if a.get('in_pool') is True)
     payload = {
         'total': len(accounts),
         'accounts': accounts,
         'pool_synced': synced,
-        'pool_available': bool(status.get('connected')),
+        'pool_available': (status.get('connected') is True and isinstance(status.get('accounts'), list)
+                           and not status.get('status_error')),
         'local_group_pool': local_group_pool,
         # 分组上下文：前端据此标注「本列表来自哪个分组」，并决定能否在这里
         # 管理账号（没有本地目录的分组只能看，不能加 / 移 / 删）。
@@ -1168,8 +1262,9 @@ async def list_accounts(upstream_id: int | None = Query(None),
         'auth_dir': str(base_dir or ''),
         'manageable': base_dir is not None,
     }
-    accountcache.put(cache_key, payload)
-    return payload
+    if signature is not None and _current_pool_status(accounts, status):
+        accountcache.put(cache_key, payload, read=read, signature=signature)
+    return _with_credit_metadata(payload, base_dir)
 
 
 @router.get('/accounts/order')
@@ -1212,10 +1307,10 @@ async def upstream_status(upstream_id: int | None = Query(None),
     `/upstream/logs` 同族的命名。
     """
     group = _group(upstream_id)
-    if upstreamsvc.uses_local_group_pool(group):
-        return grouppool.group_pool_status(group)
-    return await wb2api.get_status(base_url=group['base_url'],
-                                   api_key=upstreamsvc.forward_api_key(group))
+    read = accountcache.Read(group, upstreamsvc.forward_api_key(group))
+    cache_key = _account_cache_key(read, _group_dir(group))
+    status, _ = await _observe_pool(group, read, cache_key, upstreamsvc.uses_local_group_pool(group))
+    return status
 
 
 def _strip_cn_prefix(m: dict) -> dict:
@@ -2182,6 +2277,7 @@ async def _prepare_checkin(group: dict, upstream_id: int | None, directory: Path
 def _checkin_balance_auth(filename: str, directory: Path, sent: dict) -> dict | None:
     """签到回执可能晚于重新登录或令牌过期，此时不再补查旧会话的余额。"""
     try:
+        revision = wb2api.account_revision(directory / filename)
         current = _auth_dict(wb2api.read_account_file_any(filename, directory), directory)
     except (OSError, ValueError):
         return None
@@ -2191,6 +2287,7 @@ def _checkin_balance_auth(filename: str, directory: Path, sent: dict) -> dict | 
     if any(str(current[k] or '') != str(sent[k] or '') for k in identity):
         return None
     current['_credit_file'] = filename
+    current['_credit_revision'] = revision
     return current
 
 
@@ -2309,6 +2406,7 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
     # 手动签到不会带动它更新，所以这里主动查一次返回给前端。
     credits: int | float | None = None
     expiries: list[dict] = []
+    credit_meta: dict = {}
     if ok:
         # 签到会改变余额，先失效缓存再查实时值
         creditsvc.invalidate(uid, auth_dir=base_dir)
@@ -2317,6 +2415,7 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
         if code == 0 and _checkin_group_current(group, upstream_id, base_dir):
             current = _checkin_balance_auth(filename, base_dir, payload)
             if current is not None:
+                current['_credit_meta'] = credit_meta
                 _, credits, _, _, _, expiries = await creditsvc.get_credits(
                     current, nickname=nickname, force=True,
                 )
@@ -2330,6 +2429,7 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
         'already': code == 10001,
         'credits': credits,
         'expiries': expiries,
+        **credit_meta,
     }
 
 
@@ -2447,6 +2547,8 @@ async def account_credits(
     acct = raw.get('account', raw) or {}
     auth = _auth_dict(raw, base_dir)
     auth['_credit_file'] = filename
+    auth['_credit_revision'] = wb2api.account_revision(base_dir / filename)
+    auth['_credit_meta'] = {}
     ok, value, message, cached, age, expiries = await creditsvc.get_credits(
         auth, force=force, nickname=str(acct.get('nickname') or ''),
     )
@@ -2458,6 +2560,7 @@ async def account_credits(
         'cached': cached,
         'cache_age': age,
         'expiries': expiries,
+        **auth['_credit_meta'],
     }
 
 
@@ -2547,14 +2650,44 @@ def credits_snapshot(include_inactive: bool = Query(False),
     }
 
 
+def _credit_risk_pause(account: dict) -> bool:
+    """上游风险状态损坏时不展示已缓存的明细，也不主动探测该账号。"""
+    risk = account.get('refresh_risk')
+    if risk is None:
+        return False
+    if not isinstance(risk, dict) or risk.get('paused'):
+        return True
+    try:
+        return accountrisk.is_risk_pause(account)
+    except (TypeError, ValueError, OverflowError):
+        return True
+
+
 def _skip_auto_credits(account: dict) -> bool:
-    """页面心跳不测活。模型专属冷却或积分不足不等同于登录失效。"""
+    """只读余额允许有效的临时手动冷却。一般停用、额度排队和认证风险仍须跳过。"""
     return bool(
-        account.get('disabled_by_panel') or account.get('manual_disabled') or account.get('disabled')
+        account.get('disabled_by_panel') or account.get('disabled')
+        or (account.get('manual_disabled') and not wb2api.manual_cooling_active(account))
         or account.get('is_expired') or account.get('needs_relogin') or account.get('invalid_reason')
         or account.get('auth_status') in ('token_expired', 'token_revoked', 'session_dead',
                                           'auth_rejected', 'account_restricted')
     )
+
+
+def _credit_sources(accounts: list[dict]) -> list[dict]:
+    """批量余额按 UID 返回。多个文件共用 UID 时，只接受唯一活动文件或唯一确认入池的文件。"""
+    by_uid: dict[str, list[dict]] = {}
+    for account in accounts:
+        by_uid.setdefault(account['uid'], []).append(account)
+    selected = []
+    for copies in by_uid.values():
+        if len(copies) > 1:
+            copies = [a for a in copies if not a.get('disabled_by_panel')]
+        if len(copies) > 1:
+            copies = [a for a in copies if a.get('in_pool') is True]
+        if len(copies) == 1:
+            selected.append(copies[0])
+    return selected
 
 
 @router.post('/accounts/refresh-credits')
@@ -2596,9 +2729,9 @@ async def refresh_all_credits(
         # 不必为它把整池都打一遍上游。文件名不在本组时按 404 处理，
         # 不静默退化成「刷了全部」——那会让用户以为只刷新了一个。
         wanted = str(file).strip()
-        picked = [a for a in accounts
-                  if str(a.get('file') or '') == wanted
-                  or _export_account_name(Path(str(a.get('file') or ''))) == wanted]
+        picked = [a for a in accounts if a.get('file') == wanted]
+        if not picked:
+            picked = [a for a in accounts if a.get('file') == wanted + wb2api.DISABLED_SUFFIX]
         if not picked:
             raise HTTPException(status_code=404, detail='账号不存在（可能已被删除或不在该分组）')
         accounts = picked
@@ -2618,9 +2751,10 @@ async def refresh_all_credits(
         status = (grouppool.group_pool_status(group) if upstreamsvc.uses_local_group_pool(group)
                   else await accountrisk.batch_status(group))
         wb2api.merge_pool_status(accounts, status, base_dir, session_dead=creditsvc.session_dead_uids(base_dir))
-    accounts = [a for a in accounts if not a.get('realm_unavailable')]
+    accounts = _credit_sources([a for a in accounts if not a.get('realm_unavailable')])
     skipped = count - len(accounts)
     sem = asyncio.Semaphore(config.CREDITS_CONCURRENCY)
+    credit_meta: dict[str, dict] = {}
 
     async def one(
         acc: dict,
@@ -2639,13 +2773,18 @@ async def refresh_all_credits(
             if not force:
                 auth['_auto_credits'] = True
                 auth['_skip_credits'] = _skip_auto_credits(acc)
-            if accountrisk.is_risk_pause(acc):
+            if _credit_risk_pause(acc):
                 return acc['uid'], False, None, '账号已保护性暂停，请检查账号预警', False, None, [], revision
+            if not force and (acc.get('disabled_by_panel') or acc.get('auth_status')):
+                # 启停只改文件后缀，同一凭证的计费缓存可能仍在。不可将它作为本轮新余额返回。
+                return acc['uid'], False, None, '账号当前不可用，已跳过自动积分查询', False, None, [], revision
             if routable_realm(auth) is None or (acc.get('realm') and stored_realm(auth) != acc['realm']):
                 return acc['uid'], False, None, '账号版本不可用或已变更，已跳过', False, None, [], ''
             if not auth['uid'] or str(auth['uid']) != acc['uid']:
                 # 排队期间文件可能已替换，不能把新账号的余额返回给旧的列表项。
                 return acc['uid'], False, None, '账号信息缺失或已变更，请刷新列表', False, None, [], ''
+            auth['_credit_revision'] = revision
+            auth['_credit_meta'] = credit_meta[acc['uid']] = {}
             ok, value, message, cached, age, expiries = await creditsvc.get_credits(
                 auth, force=force, nickname=str(acc.get('nickname') or ''),
             )
@@ -2669,14 +2808,16 @@ async def refresh_all_credits(
             'cache_age': age,
             'message': message,
             'expiries': expiries,
+            **(credit_meta.get(uid, {}) if ok and revision else {}),
         }
         # 企业额度不限量时，查询成功但没有可相加的数值。
         if not ok:
+            meta[uid]['credit_query_failed'] = True
             if creditsvc.restricted_message(message) or (
                     not force and revision and revision == acc.get('account_revision')
                     and acc.get('auth_status') == 'account_restricted'):
                 meta[uid]['auth_status'] = 'account_restricted'
-            if not force and (_skip_auto_credits(acc) or accountrisk.is_risk_pause(acc)):
+            if not force and (_skip_auto_credits(acc) or _credit_risk_pause(acc)):
                 skipped += 1
                 continue
             failed.append(f'{uid[:12]}: {message}')
@@ -3325,6 +3466,20 @@ def _probe_auth(filename: str, directory: Path) -> dict:
     return auth
 
 
+async def _probe_group_model(group: dict, auth: dict, model: str) -> dict:
+    """同址组手动探测和网关共享等待。读到已有等待时不重复计时。"""
+    if not auth.get('access_token') or not upstreamsvc.uses_local_group_pool(group):
+        return await tencent.probe_model(auth, model)
+    realm = routable_realm(auth)
+    if realm and (wait := grouppool.local_model_busy_wait(group, realm, model)):
+        return {'status': 'rate', 'code': '14003', 'reason': 'model_busy', 'retry_after': wait,
+                'latency_ms': 0, 'message': f'模型繁忙，已跳过探测，请 {wait} 秒后再试。'}
+    detail = await tencent.probe_model(auth, model)
+    if realm and detail.get('reason') == 'model_busy' and (wait := detail.get('retry_after')):
+        grouppool.note_local_model_busy(group, realm, model, wait)
+    return detail
+
+
 @router.post('/accounts/{filename}/test')
 async def account_test(filename: str, upstream_id: int | None = Query(None),
                        user: dict = Depends(security.require_admin)) -> dict:
@@ -3332,7 +3487,13 @@ async def account_test(filename: str, upstream_id: int | None = Query(None),
     base_dir = _require_dir(group)
     # 单号与批量探测共用同一份认证解析，保留值、线路和所属版本必须与余额核验一致。
     auth = _probe_auth(filename, base_dir)
-    ok, message = await tencent.probe_account(auth)
+    if upstreamsvc.uses_local_group_pool(group):
+        detail = await _probe_group_model(group, auth, tencent.DEFAULT_PROBE_MODEL)
+        if detail.get('reason') == 'model_busy':
+            return {'ok': False, **detail}
+        ok, message = detail['status'] == 'ok', detail['message']
+    else:
+        ok, message = await tencent.probe_account(auth)
     if not ok and tencent.classify_probe_result(ok, message)[0] == spendguard.CODE:
         return {'ok': False, 'message': message, 'status': spendguard.CODE}
     if ok:
@@ -3474,7 +3635,7 @@ async def probe_models(body: dict = Body(...),
                 else:
                     try:
                         detail = await asyncio.wait_for(
-                            tencent.probe_model(auth, model),
+                            _probe_group_model(group, auth, model),
                             timeout=_PROBE_REQUEST_TIMEOUT,
                         )
                     except asyncio.TimeoutError:

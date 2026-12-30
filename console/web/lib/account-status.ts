@@ -54,6 +54,44 @@ export type AvailabilityTier =
   | 'notLoaded'
   | 'online';
 
+function poolUid(row: Record<string, unknown>): string {
+  if (!row || typeof row !== 'object') return '';
+  const raw = 'uid' in row ? row.uid : row.UID;
+  if (typeof raw !== 'string' && !Number.isSafeInteger(raw)) return '';
+  const uid = String(raw);
+  const realm = 'realm' in row ? row.realm : row.Realm;
+  if (uid.trim() !== uid || ('UID' in row && String(row.UID) !== uid)
+      || (realm != null && (typeof realm !== 'string' || realm.trim() !== realm))
+      || ('Realm' in row && realm !== row.Realm)) return '';
+  const stamp = row.refresh_succeeded_at;
+  if ('refresh_succeeded_at' in row && (typeof stamp !== 'number' || !Number.isSafeInteger(stamp)
+      || stamp < 0 || stamp > 253402300799)) return '';
+  return uid;
+}
+
+function completeCount(upstream: UpstreamStatus, rows: unknown[]): boolean {
+  return !('total' in upstream) || upstream.total === rows.length;
+}
+
+/** #623 状态接口即使返回 HTTP 200 也可能未连接。不要显示上游原始错误或凭据。 */
+export function upstreamStatusIssue(upstream: UpstreamStatus | null, accounts: Account[]): string | null {
+  switch (upstream?.status_error) {
+    case 'unauthorized': return 'accounts.upstreamUnauthorized';
+    case 'not_found': return 'accounts.upstreamNotFound';
+    case 'unreachable': return 'accounts.upstreamUnreachable';
+    case 'timeout': return 'accounts.upstreamTimeout';
+    case 'unavailable': return 'accounts.upstreamUnavailable';
+    case 'invalid_response': return 'accounts.upstreamInvalidResponse';
+    case 'incomplete': return 'accounts.upstreamIncomplete';
+  }
+  if (upstream?.connected !== true) return 'accounts.upstreamStatusFailed';
+  if (!Array.isArray(upstream.accounts) || !completeCount(upstream, upstream.accounts)
+      || upstream.accounts.some(row => !poolUid(row))) {
+    return 'accounts.upstreamIncomplete';
+  }
+  return accounts.some(a => a.poolUnknown && a.poolSessionMismatch) ? 'accounts.upstreamSessionMismatch' : null;
+}
+
 /**
  * 把上游 `/status` 的账号池状态合并进本地账号列表。
  *
@@ -71,10 +109,10 @@ export function mergePoolStatus(
   const pool = new Map<string, Map<string, Record<string, unknown>>>();
   const rows = upstream?.connected === true && Array.isArray(upstream.accounts) ? upstream.accounts : null;
   const ambiguous = new Set(rows && Array.isArray(upstream?.ambiguous_uids) ? upstream.ambiguous_uids : []);
-  let poolKnown = rows !== null;
+  let poolKnown = rows !== null && upstream !== null && upstream.status_error !== 'incomplete'
+    && completeCount(upstream, rows);
   for (const item of rows ?? []) {
-    const raw = item?.uid ?? item?.UID;
-    const uid = typeof raw === 'string' || typeof raw === 'number' ? String(raw).trim() : '';
+    const uid = poolUid(item);
     if (!uid) {
       poolKnown = false;
       continue;
@@ -85,13 +123,25 @@ export function mergePoolStatus(
     versions.set(realm, item);
     pool.set(uid, versions);
   }
-  return accounts.map((a) => {
+  const files = new Map<string, number>();
+  const matches = new Map<Record<string, unknown>, number>();
+  const candidates = accounts.map((a) => {
+    files.set(a.uid, (files.get(a.uid) ?? 0) + 1);
     const versions = pool.get(a.uid);
     // 存量上游不带版本时只接受唯一的那一项。不同版本、重名文件或重复的
     // 上游记录都不能用来判断当前文件已失效，也不能作为重新登录的目标。
     const p = versions?.get(a.realm ?? 'cn') ?? (versions?.size === 1 ? versions.get('') : undefined);
-    if (isAccountAmbiguous(a) || ambiguous.has(a.uid) || (versions && !p)
-        || (p && 'enterprise_id' in p && String(p.enterprise_id ?? '') !== (a.enterprise_id ?? ''))) {
+    const conflict = isAccountAmbiguous(a) || ambiguous.has(a.uid) || (versions && !p)
+      || (p && 'enterprise_id' in p && String(p.enterprise_id ?? '') !== (a.enterprise_id ?? ''));
+    const mismatch = p && typeof p.refresh_succeeded_at === 'number' && typeof a.refresh_succeeded_at === 'number'
+      && p.refresh_succeeded_at !== a.refresh_succeeded_at;
+    if (p && !conflict && !mismatch && !a.disabled_by_panel) matches.set(p, (matches.get(p) ?? 0) + 1);
+    return {account: a, p, conflict, mismatch};
+  });
+  return candidates.map(({account, p, conflict, mismatch}) => {
+    // 重试只以本次的两个时间戳为准，同一条网关状态不能分给两份文件。
+    const a = {...account, poolSessionMismatch: false, requireCreditRevision: (files.get(account.uid) ?? 0) > 1};
+    if (conflict || (p && !mismatch && !a.disabled_by_panel && (matches.get(p) ?? 0) > 1)) {
       return {
         ...a, invalid_reason_code: 'ambiguous_identity', in_pool: false, poolUnknown: false,
         checkin_supported: false, credits: null, creditRestricted: false, needs_relogin: false,
@@ -100,9 +150,32 @@ export function mergePoolStatus(
         healthy: null, refresh_risk: null, success_count: null, err_total: null, in_flight: null,
       } satisfies Account;
     }
-    if (p && typeof p.refresh_succeeded_at === 'number' && typeof a.refresh_succeeded_at === 'number'
-        && p.refresh_succeeded_at !== a.refresh_succeeded_at) {
-      return {...a, in_pool: undefined, poolUnknown: true};
+    if (a.disabled_by_panel) {
+      // 刚改名的文件不接单。仅在能确认同一来源时保留保护信号，不继承运行中的余额。
+      const paused: Account = {...a, in_pool: false, poolUnknown: false, credits: null};
+      if (!p || mismatch || a.requireCreditRevision) return paused;
+      if (p.realm_unavailable === true) {
+        paused.realm_unavailable = true;
+        paused.checkin_supported = false;
+      }
+      const risk = p.refresh_risk as Account['refresh_risk'];
+      if (risk && !a.refresh_risk?.needs_review &&
+          (risk.needs_review || risk.until > (a.refresh_risk?.until ?? 0))) paused.refresh_risk = risk;
+      if (!isAccountBanned(a) && (p.disabled === true || p.cooling === true)) {
+        const signal = {...a, auth_status: null, disabled_by_panel: false,
+          disabled: p.disabled === true, disabled_reason: typeof p.disabled_reason === 'string' ? p.disabled_reason : '',
+          cooling: p.cooling === true, cool_reason: typeof p.cool_reason === 'string' ? p.cool_reason : ''};
+        if (signal.disabled) {
+          paused.disabled = true;
+          paused.disabled_reason = signal.disabled_reason;
+        }
+        const auth = authStatus(signal);
+        if (auth && (!a.auth_status || auth === 'account_restricted')) paused.auth_status = auth;
+      }
+      return paused;
+    }
+    if (mismatch) {
+      return {...a, in_pool: undefined, poolUnknown: true, poolSessionMismatch: true};
     }
     if (!p && !poolKnown) return {...a, in_pool: undefined, poolUnknown: true};
     // in_pool 由**本次这份上游快照**判定，而不是沿用后端那个标记：
@@ -291,7 +364,7 @@ export function isAccountAmbiguous(a: Account): boolean {
 
 /** #581 单次签到与批量签到分开。停用转发或关闭自动任务不妨碍手动单签。 */
 export function canCheckin(a: Account, mode: 'single' | 'batch'): boolean {
-  if (isRealmUnavailable(a) || isAccountAmbiguous(a) || a.checkin_supported === false || a.disabled || isAccountBanned(a) || sessionInvalid(a)
+  if (a.poolSessionMismatch || isRealmUnavailable(a) || isAccountAmbiguous(a) || a.checkin_supported === false || a.disabled || isAccountBanned(a) || sessionInvalid(a)
       || authCooling(a) || creditQueryRestricted(a) || a.is_expired) return false;
   if (mode === 'single' && !String(a.uid ?? '').trim()) return false;
   if (a.refresh_risk?.needs_review || (a.refresh_risk?.until ?? 0) * 1000 > Date.now()) return false;
@@ -299,6 +372,19 @@ export function canCheckin(a: Account, mode: 'single' | 'batch'): boolean {
     return false;
   }
   return mode === 'single' || !(a.skip_tasks || a.disabled_by_panel || a.manual_disabled);
+}
+
+/** 手动冷却借用 manual_disabled 防止签到提前恢复接单。仅在展示层区分这两种状态。
+ *  原因由面板写入，不能用 cooling / until 推断：签到后它们可能已提前清空。 */
+export function manualCoolingUntil(a: {manual_disabled?: unknown; manual_reason?: unknown}): number | null {
+  if (a.manual_disabled !== true || typeof a.manual_reason !== 'string') return null;
+  const match = /^手动冷却（到期 (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,6}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)）：/.exec(a.manual_reason);
+  if (!match) return null;
+  // Date.parse 可能把 2 月 31 日归到 3 月，拒绝这种无效标记。
+  const wallTime = Date.parse(match[1] + 'Z');
+  if (!Number.isFinite(wallTime) || new Date(wallTime).toISOString().slice(0, 19) !== match[1]) return null;
+  const until = Date.parse(match[1] + match[3]) + Number(('0.' + (match[2] ?? '0'))) * 1000;
+  return Number.isFinite(until) && until > Date.now() ? until : null;
 }
 
 /** 该账号的可用性分档（顺序即优先级，见模块注释）。 */
@@ -310,9 +396,10 @@ export function availabilityOf(a: Account): AvailabilityTier {
   // 若不先判就会落到 notLoaded，显示成「未加载 / 账号文件可能有问题」——
   // 而它其实是用户自己刚点的「停用」，看着像故障（实测会在界面上造成这种误导）。
   if (a.disabled_by_panel) return 'disabledByPanel';
+  const timedHold = manualCoolingUntil(a);
   // 限制不能靠重登解除。人工停用也不能因为一次认证失败被拉进恢复队列。
   if (!isAccountBanned(a)) {
-    if (a.manual_disabled === true) return 'manualDisabled';
+    if (a.manual_disabled === true && !timedHold) return 'manualDisabled';
     if (!a.disabled && creditQueryRestricted(a)) return 'creditRestricted';
     if (sessionInvalid(a)) return 'needsRelogin';
   }
@@ -321,7 +408,7 @@ export function availabilityOf(a: Account): AvailabilityTier {
   if (a.poolUnknown) return 'unknown';
   if (a.refresh_risk?.needs_review || (a.refresh_risk?.until ?? 0) * 1000 > Date.now()) return 'riskPaused';
   if (a.is_expired) return 'expired';
-  if (a.cooling) return 'cooling';
+  if (a.cooling || timedHold) return 'cooling';
   // 判据用 success_count 而不是 last_success：后者是 Go 的 time.Time 配
   // omitempty，而 omitempty 对结构体类型**不生效**——从未成功过的账号会序列化成
   // "0001-01-01T00:00:00Z"，在 JS 里是**真值**，判空永远不命中（实测确认）。
@@ -341,8 +428,9 @@ export function creditQueryRestricted(a: Account) {
 
 /** 两个请求可能跨过一次重登或凭证刷新。旧服务两边都没有版本，仍按原方式合并。 */
 export function creditMatchesAccount(a: Account, meta?: CreditsMeta): boolean {
-  return !isAccountAmbiguous(a) && (meta?.account_revision === undefined ||
-    (!!meta.account_revision && meta.account_revision === a.account_revision));
+  if (a.poolSessionMismatch || isAccountAmbiguous(a)) return false;
+  if (meta?.account_revision === undefined) return !a.requireCreditRevision;
+  return !!meta.account_revision && meta.account_revision === a.account_revision;
 }
 
 /** 仪表盘的余额表独立于账号列表，旧的余额和受限标记必须一起作废。 */
@@ -447,7 +535,7 @@ type CreditAccount = Account & {creditKey?: string; creditRevisionMismatch?: boo
 
 // 即使限制状态优先显示、不能通过重登解除，已标为失效的旧会话余额仍须作废。
 function staleBalance(a: Account) {
-  return isAccountAmbiguous(a) || a.needs_relogin === true || sessionInvalid(a) || authCooling(a) || creditQueryRestricted(a)
+  return a.poolSessionMismatch === true || isAccountAmbiguous(a) || a.needs_relogin === true || sessionInvalid(a) || authCooling(a) || creditQueryRestricted(a)
     || (isRealmUnavailable(a) && authStatus(a) != null);
 }
 
@@ -544,7 +632,7 @@ export function availabilityTitleKey(tier: AvailabilityTier, a?: Account): strin
     case 'cooling':
       return authCooling(a) ? 'accounts.badgeAuthCoolingTitle' : null;
     case 'unknown':
-      return 'accounts.badgeUnknownTitle';
+      return a?.poolSessionMismatch ? 'accounts.upstreamSessionMismatch' : 'accounts.badgeUnknownTitle';
     case 'neverSucceeded':
       return 'accounts.badgeNeverSucceededTitle';
     case 'notLoaded':
@@ -748,12 +836,18 @@ export interface PoolTotals {
  */
 export function poolTotals(upstream: UpstreamStatus | null, realm: string): PoolTotals {
   const perRealm = upstream?.realm_totals?.[realm];
+  // 配套网关在汇总中先计 manual_disabled。仅移动已确认的对应行，保持总数与健康数不变。
+  const rows = upstream?.accounts;
+  const holds = upstream?.connected && Array.isArray(rows) && completeCount(upstream, rows)
+    ? rows.filter(row => poolUid(row) && (!perRealm || (row.realm ?? row.Realm) === realm)
+      && !row.disabled && !row.realm_unavailable && manualCoolingUntil(row)).length : 0;
+  const timed = Math.min(holds, perRealm?.disabled ?? upstream?.disabled ?? 0);
   if (perRealm) {
     return {
       total: perRealm.total,
       healthy: perRealm.healthy,
-      cooling: perRealm.cooling,
-      disabled: perRealm.disabled,
+      cooling: perRealm.cooling + timed,
+      disabled: perRealm.disabled - timed,
       known: true,
       globalOnly: false,
     };
@@ -762,8 +856,8 @@ export function poolTotals(upstream: UpstreamStatus | null, realm: string): Pool
   return {
     total: upstream?.total ?? 0,
     healthy: upstream?.healthy ?? 0,
-    cooling: upstream?.cooling ?? 0,
-    disabled: upstream?.disabled ?? 0,
+    cooling: (upstream?.cooling ?? 0) + timed,
+    disabled: (upstream?.disabled ?? 0) - timed,
     known: hasTop,
     globalOnly: hasTop,
   };

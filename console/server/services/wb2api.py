@@ -9,6 +9,7 @@ import hashlib
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -18,6 +19,7 @@ import tempfile
 import time
 from pathlib import Path
 from stat import S_ISREG
+from typing import NamedTuple
 from urllib.parse import quote
 
 from .. import config
@@ -559,6 +561,21 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
     return out
 
 
+class LocalPoolAccount(dict):
+    """本地固定接单只向选中的文件合并状态。来源留在进程内，不写入 /status 响应。"""
+    __slots__ = ('_source',)
+
+    def __init__(self, row: dict, acct: dict):
+        super().__init__(row)
+        self._source = (acct['file'], acct.get('enterprise_id') or '')
+
+    def matches(self, acct: dict) -> bool:
+        # 兼容只按 UID 查询认证原因的调用。文件列表一定带 file，企业标识按加载时规范化。
+        filename, enterprise = self._source
+        return (('file' not in acct or acct['file'] == filename)
+                and ('enterprise_id' not in acct or str(acct['enterprise_id'] or '').strip() == enterprise))
+
+
 def merge_pool_status(accounts: list[dict], status: dict,
                       auth_dir: str | Path | None = None, *,
                       session_dead: set[str] | None = None) -> list[dict]:
@@ -593,24 +610,45 @@ def merge_pool_status(accounts: list[dict], status: dict,
 
     # 有些旧网关只给 UID。目录里有多个版本或企业时，不应把这条状态分给所有人。
     owners: dict[str, set[tuple[str, str]]] = {}
+    matches: dict[tuple[str, str], int] = {}
     for row in accounts:
         owners.setdefault(row['uid'], set()).add((
             row.get('realm') or 'cn', str(row.get('enterprise_id') or '')))
+        if not row.get('disabled_by_panel'):
+            matches[(row['uid'], row.get('realm') or 'cn')] = 0
+
+    # 先按网关明确给出的文件、企业和登录时间筛选。剩余多个活动副本仍匹配同一行时，
+    # 不能把一个成员当成多次入池，也不能按文件名顺序选一个来显示其余额。
+    candidates = []
+    for a in accounts:
+        uid = a['uid']
+        versions = pool.get(uid, {})
+        identity = (uid, a.get('realm') or 'cn')
+        p = versions.get(identity[1])
+        if not p and len(versions) == 1 and len(owners[uid]) == 1:
+            p = versions.get('')
+        conflict = (uid in conflicts or (bool(versions) and not p)
+                    or (isinstance(p, LocalPoolAccount) and not p.matches(a))
+                    or (p is not None and 'enterprise_id' in p
+                        and str(p.get('enterprise_id') or '') != str(a.get('enterprise_id') or '')))
+        if (p and 'refresh_succeeded_at' in p and 'refresh_succeeded_at' in a
+                and p['refresh_succeeded_at'] != a['refresh_succeeded_at']):
+            # 网关仍在热加载，暂时不能把上一次登录的拒绝或余额归给新凭证。
+            p = None
+        if a.get('disabled_by_panel') and identity in matches:
+            p = None
+        if p and not conflict and not a.get('disabled_by_panel'):
+            matches[identity] += 1
+        candidates.append((a, identity, p, conflict))
 
     from .credits import billing_restricted, session_scope
     # 要实际发送请求的批次可传刚核对过凭证代次的记录，不复用列表展示的短缓存。
     dead = _session_dead_cached(auth_dir) if session_dead is None else session_dead
     owner = session_scope(auth_dir)
     inactive_auth = (status or {}).get('inactive_auth')
-    for a in accounts:
+    for a, identity, p, conflict in candidates:
         uid = a['uid']
-        versions = pool.get(uid, {})
-        p = versions.get(a.get('realm') or 'cn')
-        if not p and len(versions) == 1 and len(owners[uid]) == 1:
-            p = versions.get('')
-        if (uid in conflicts or (versions and not p)
-                or (p and 'enterprise_id' in p
-                    and str(p.get('enterprise_id') or '') != str(a.get('enterprise_id') or ''))):
+        if conflict or (p and matches.get(identity, 0) > 1):
             a.update(in_pool=False, needs_relogin=False, checkin_supported=False, credits=None,
                      invalid_reason_code='ambiguous_identity',
                      invalid_reason='同一账号的版本、企业或启停文件冲突，请核对分组内的重复文件')
@@ -618,11 +656,8 @@ def merge_pool_status(accounts: list[dict], status: dict,
                           'cool_reason', 'cool_remaining_sec', 'refresh_risk', 'active_credit_reserve'):
                 a.pop(field, None)
             continue
-        if (p and 'refresh_succeeded_at' in p and 'refresh_succeeded_at' in a
-                and p['refresh_succeeded_at'] != a['refresh_succeeded_at']):
-            # 网关仍在热加载，暂时不能把上一次登录的拒绝或余额归给新凭证。
-            p = None
-        a['in_pool'] = p is not None
+        paused_file = a.get('disabled_by_panel') is True
+        a['in_pool'] = p is not None and not paused_file
         # 面板先读本地文件，上游重启后可能才读到新的开关。任一端尚未放行时都不能
         # 使用该凭证。这里不改停用、冷却或登录失败记录，恢复时重新合并。
         was_unavailable = a.get('realm_unavailable') is True
@@ -637,7 +672,7 @@ def merge_pool_status(accounts: list[dict], status: dict,
                                       and supports_checkin(a.get('realm', 'cn')))
         # 配置值与上游已加载的值分开显示。旧版上游未回报时不能猜成 0。
         a.pop('active_credit_reserve', None)
-        if p and 'credit_reserve' in p:
+        if p and not paused_file and 'credit_reserve' in p:
             try:
                 a['active_credit_reserve'] = validate_credit_reserve(p['credit_reserve'])
             except ValueError:
@@ -649,7 +684,7 @@ def merge_pool_status(accounts: list[dict], status: dict,
         if a.get('needs_relogin') and a.get('invalid_reason') == _RELOGIN_REASON:
             a['invalid_reason'] = ''
         a.pop('auth_status', None)
-        inactive = (inactive_auth.get(a['uid']) if not versions and a.get('disabled_by_panel')
+        inactive = (inactive_auth.get(a['uid']) if uid not in pool and paused_file
                     and isinstance(inactive_auth, dict) else None)
         if isinstance(inactive, str) and inactive in AUTH_REASONS:
             a['auth_status'] = inactive
@@ -678,6 +713,15 @@ def merge_pool_status(accounts: list[dict], status: dict,
             a['credits'] = None
             if not a.get('invalid_reason'):
                 a['invalid_reason'] = _RELOGIN_REASON
+        if paused_file:
+            # 改名与热加载之间仍可能收到旧行。明确的认证失败和保护性暂停仍须阻止单号签到，
+            # 但不能把旧余额、冷却或请求计数作为停用文件的运行状态。
+            a['credits'] = None
+            if p:
+                a['disabled'] = p.get('disabled') is True
+                a['disabled_reason'] = str(p.get('disabled_reason') or '') if a['disabled'] else ''
+                a['refresh_risk'] = p.get('refresh_risk')
+            p = None
         if not p:
             # 上游未返回该账号：可能刚添加尚未重载，也可能上游根本没加载成功。
             # 保持其余字段为 None（前端据此单独展示，而不是当成「在线」）。
@@ -697,7 +741,10 @@ def merge_pool_status(accounts: list[dict], status: dict,
         if a.get('auth_status') or unavailable:
             a['credits'] = None
         elif not a['needs_relogin']:
-            a['credits'] = int(credits) if isinstance(credits, (int, float)) else None
+            # 部分网关保留小数。快照与实时账单只在金额完全相同时才可共用明细。
+            a['credits'] = credits if (
+                type(credits) in (int, float) and 0 <= credits <= 2**53 - 1 and math.isfinite(credits)
+            ) else None
         a['cooling'] = bool(p.get('cooling'))
         # 冷却剩余秒数：上游状态机给的是权威值（可能是它解析出的「上游重置时刻」，
         # 也可能是无时间文案时的有界退避）。展示出来，用户就知道还要等多久，
@@ -911,20 +958,121 @@ def _auth_headers(api_key: str | None = None) -> dict:
     return {'Authorization': f'Bearer {key}'} if key else {}
 
 
+def _valid_active_count(value: object) -> bool:
+    # Go 读取整数，不接受布尔、浮点数或字符串。
+    return type(value) is int and 0 <= value <= 100
+
+
+def active_account_state(status: dict) -> dict[str, int] | None:
+    """只读运行中的上游。旧版本、残缺状态都不代表上限已生效。"""
+    state = status.get('active_accounts')
+    fields = ('limit', 'cn', 'global')
+    if not isinstance(state, dict) or not all(_valid_active_count(state.get(k)) for k in fields):
+        return None
+    single = status.get('single_account')
+    ceiling = 1 if isinstance(single, dict) and single.get('enabled') is True else state['limit']
+    if state['cn'] > ceiling or state['global'] > ceiling:
+        return None
+    return {k: state[k] for k in fields}
+
+
+def _unavailable_status(kind: str, message: str) -> dict:
+    # 这里只返回本地固定文案，避免把代理错误页、连接地址或鉴权头带回账号页。
+    return {'connected': False, 'status_error': kind, 'error': message}
+
+
+def _valid_refresh_risk(risk: object) -> bool:
+    if risk is None:
+        return True
+    if not isinstance(risk, dict):
+        return False
+    for key in ('until', 'last_failure_at', 'retry_after_sec', 'failures'):
+        value = risk.get(key, 0)
+        if type(value) is not int or not 0 <= value <= 253402300799:
+            return False
+    return all(type(risk.get(key, False)) is bool for key in ('paused', 'needs_review'))
+
+
+def _status_accounts(data: dict) -> dict:
+    """明确的空池和拿不到名单是两种状态。残缺响应仍可核对其中身份明确的行。"""
+    if 'accounts' not in data:
+        # 旧上游只提供运行中的配置和计数。能读到设置不代表可以判断账号是否入池。
+        fields = ('single_account', 'active_accounts', 'prompt_reload', 'prompt_reload_error',
+                  'total', 'healthy', 'disabled', 'cooling', 'in_flight_full', 'realm_totals',
+                  'sticky_sessions', 'redis_mode')
+        return {**{k: data[k] for k in fields if k in data}, 'connected': True, 'status_error': 'incomplete'}
+    rows = data.get('accounts')
+    if not isinstance(rows, list):
+        return _unavailable_status('incomplete', '上游未返回账号列表')
+    valid = []
+    identities = set()
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        uid = item.get('uid', item.get('UID'))
+        realm = item.get('realm', item.get('Realm'))
+        # 网关输出的是秒数，旧版可能省略。无法辨别代次时不能把该行当成在线。
+        stamp = item.get('refresh_succeeded_at', 0)
+        if (type(uid) not in (str, int) or not str(uid) or str(uid) != str(uid).strip()
+                or (type(uid) is int and abs(uid) > 9007199254740991)
+                or ('UID' in item and str(item['UID']) != str(uid))
+                or (realm is not None and (not isinstance(realm, str) or realm.strip() != realm))
+                or type(stamp) is not int or not 0 <= stamp <= 253402300799
+                or not _valid_refresh_risk(item.get('refresh_risk'))
+                or ('Realm' in item and item['Realm'] != realm)):
+            continue
+        row = {**item, 'uid': str(uid)}
+        identities.add((row['uid'], realm or ''))
+        if realm is not None:
+            row['realm'] = realm
+        valid.append(row)
+    total = data.get('total')
+    # 保留重复行供账号页定位冲突，不能用它们确认总余额或解除已有暂停。
+    incomplete = (len(identities) != len(rows)
+                  or ('total' in data and (type(total) is not int or total != len(valid))))
+    if incomplete and not valid:
+        return _unavailable_status('incomplete', '上游账号列表不完整')
+    data.pop('status_error', None)
+    data.pop('error', None)
+    data.update(connected=True, accounts=valid)
+    if incomplete:
+        data['status_error'] = 'incomplete'
+    return data
+
+
 async def get_status(*, base_url: str | None = None, api_key: str | None = None) -> dict:
     """上游 /status。base_url / api_key 非空时查**指定分组**的实例（多分组）。"""
+    import httpx
+
     # 连接超时短一些：上游未运行时快速失败，避免拖慢管理端页面
     base = (base_url or config.WB2API_BASE).rstrip('/')
     try:
-        async with config.http_client(10, connect=3) as client:
+        async with config.http_client(10, connect=3, lane='upstream-status') as client:
             resp = await client.get(f'{base}/status', headers=_auth_headers(api_key))
-        if resp.status_code >= 400:
-            return {'connected': False, 'error': f'上游返回 {resp.status_code}'}
+    except (httpx.TimeoutException, TimeoutError):
+        return _unavailable_status('timeout', '读取上游状态超时')
+    except Exception:  # noqa: BLE001
+        return _unavailable_status('unreachable', '无法连接上游状态接口')
+    if resp.status_code >= 400:
+        kind = {401: 'unauthorized', 403: 'unauthorized', 404: 'not_found'}.get(resp.status_code, 'unavailable')
+        return _unavailable_status(kind, f'上游返回 {resp.status_code}')
+    if resp.status_code != 200:
+        return _unavailable_status('invalid_response', '上游状态接口响应异常')
+    try:
         data = resp.json()
-        data['connected'] = True
-        return data
-    except Exception as exc:  # noqa: BLE001
-        return {'connected': False, 'error': _err_text(exc)}
+    except (ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict):
+        return _unavailable_status('invalid_response', '上游没有返回可识别的状态')
+    if data.get('connected', True) is not True:
+        return _unavailable_status('unavailable', '上游报告连接不可用')
+    if 'active_accounts' in data:
+        active = active_account_state(data)
+        if active is None:
+            del data['active_accounts']
+        else:
+            data['active_accounts'] = active
+    return _status_accounts(data)
 
 
 def _admin_route_missing(resp: object) -> bool:
@@ -1242,6 +1390,34 @@ def _manual_cooling_reason(until: str, reason: str) -> str:
 
 def _is_manual_cooling_reason(value: object) -> bool:
     return bool(_MANUAL_COOLING_RE.match(str(value or '')))
+
+
+class _ManualCooling(NamedTuple):
+    marker: str
+    until: datetime.datetime
+    reason: str
+
+
+def _manual_cooling(account: dict) -> _ManualCooling | None:
+    """旧面板使用所在时区，当前版本统一写 UTC。单独的日期或缺时区的备注不算。"""
+    text = account.get('manual_reason')
+    if account.get('manual_disabled') is not True or not isinstance(text, str):
+        return None
+    marker = _MANUAL_COOLING_RE.match(text)
+    if not marker or not re.fullmatch(
+        r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)',
+        marker.group(1), re.ASCII,
+    ):
+        return None
+    until = _cooling_until(marker.group(1))
+    return _ManualCooling(text, until, text[marker.end():]) if until is not None else None
+
+
+def manual_cooling_active(account: dict) -> bool:
+    """只读查分时识别面板设置的定时冷却。调度仍严格执行 manual_disabled。"""
+    # 签到可能提前清空 until。真正到期后也要等清理任务确认，再恢复正常状态。
+    hold = _manual_cooling(account)
+    return hold is not None and hold.until > datetime.datetime.now(datetime.timezone.utc)
 
 
 def _cooling_until(value: object) -> datetime.datetime | None:
@@ -1662,40 +1838,34 @@ async def force_set_account_cooling(
     return True, '已强制设定冷却状态，上游已重启生效', changed
 
 
-def expired_manual_cooling_uids(
-    now: datetime.datetime | None = None,
-) -> list[str]:
-    """列出「强制冷却已到期」的 uid。
-
-    只认 `manual_reason` 里带 `_MANUAL_COOLING_PREFIX` 标记、且**标记中的
-    到期时间**已过的条目；用户自己摘流量的 manual_disabled（reason 是别的
-    文案）不在范围内。到期时间必须取自 reason，不能取 `until` —— 上游签到
-    会把 until 重置成零值，拿它判断会在签到后立刻清掉冷却。
-    读不到/解析不了 state.json 时返回空列表，让调用方下一轮再试。
-    """
-    try:
-        path = upstream_state_file()
-        state = json.loads(path.read_text(encoding='utf-8'))
-    except Exception:  # noqa: BLE001
-        return []
-    accounts = state.get('accounts') if isinstance(state, dict) else None
-    if not isinstance(accounts, dict):
-        return []
+def _expired_manual_markers(
+    state: dict, now: datetime.datetime | None = None,
+) -> dict[str, _ManualCooling]:
+    """只认面板生成的完整标记。签到可重置 until，因此到期依据始终取自 manual_reason。"""
     current = now or datetime.datetime.now(datetime.timezone.utc)
     if current.tzinfo is None:
         current = current.replace(tzinfo=datetime.timezone.utc)
-    expired: list[str] = []
-    for uid, account in accounts.items():
-        if not isinstance(account, dict) or not account.get('manual_disabled'):
-            continue
-        reason = str(account.get('manual_reason') or '')
-        match = _MANUAL_COOLING_RE.match(reason)
-        if not match:
-            continue
-        until = _cooling_until(match.group(1))
-        if until is not None and until <= current:
-            expired.append(str(uid))
-    return sorted(expired)
+    expired = {}
+    for uid, account in state['accounts'].items():
+        hold = _manual_cooling(account)
+        if uid and hold is not None and hold.until <= current:
+            expired[uid] = hold
+    return expired
+
+
+def _pending_manual_cooling(
+    now: datetime.datetime | None = None,
+) -> tuple[Path | None, dict[str, _ManualCooling]]:
+    try:
+        path, state = _read_cooling_state()
+        return path, _expired_manual_markers(state, now)
+    except (OSError, ValueError):
+        return None, {}
+
+
+def expired_manual_cooling_uids(now: datetime.datetime | None = None) -> list[str]:
+    """列出已到期的强制冷却。状态文件不可用时等下一轮。"""
+    return sorted(_pending_manual_cooling(now)[1])
 
 
 async def clear_expired_manual_cooling() -> int:
@@ -1706,8 +1876,8 @@ async def clear_expired_manual_cooling() -> int:
     只在真的有过期条目时才停上游（写 state.json 必须离线，否则周期 Flush
     会覆盖），清完立刻启动。
     """
-    uids = expired_manual_cooling_uids()
-    if not uids:
+    expected_path, expected = _pending_manual_cooling()
+    if not expected:
         return 0
     stopped, stop_message = await _set_upstream_running(False)
     if not stopped:
@@ -1715,12 +1885,30 @@ async def clear_expired_manual_cooling() -> int:
         return 0
     cleared = 0
     try:
-        for uid in uids:
-            try:
-                clear_account_cooling_state(uid)
-                cleared += 1
-            except Exception as exc:  # noqa: BLE001
-                logger.warning('强制冷却到期清理失败 uid=%s: %s', uid, exc)
+        # 停服前后可能有改期、手动摘流量或队列接管。必须用最终落盘状态重核标记。
+        path, state = _read_cooling_state()
+        if path != expected_path:
+            return 0
+        for uid, hold in _expired_manual_markers(state).items():
+            if expected.get(uid) != hold:
+                continue
+            account = state['accounts'][uid]
+            account['manual_disabled'] = False
+            account.pop('manual_reason')
+            # 只撤销同一次手动操作留下的硬冷却。主动清除才有权重置模型限流、
+            # 熔断、降权或故障计数，自动到期不得调用 clear_account_cooling_state。
+            if (not account.get('disabled') and account.get('cool_kind', 0) == 0
+                    and account.get('reason') == hold.reason and _cooling_until(account.get('until')) == hold.until):
+                account['until'] = '0001-01-01T00:00:00Z'
+                account.pop('cool_kind', None)
+                account.pop('reason', None)
+            cleared += 1
+        if cleared:
+            shutil.copy2(path, path.with_name(path.name + '.force-clear.bak'))
+            _atomic_write_json(path, state)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('强制冷却到期清理失败：%s', exc)
+        return 0
     finally:
         started, start_message = await _set_upstream_running(True)
         if not started:
@@ -2566,6 +2754,10 @@ def _sanitize_section(section: str, incoming: dict) -> dict:
             if key != key.casefold() or not isinstance(raw, bool):
                 raise ValueError(f'pool.{key.casefold()} 必须是 true 或 false，请使用小写字段名')
             out[key] = raw
+        elif section == 'pool' and key.casefold() == 'active_account_limit':
+            if key != 'active_account_limit' or not _valid_active_count(raw):
+                raise ValueError('pool.active_account_limit 必须是 0 到 100 的整数，请使用小写字段名')
+            out[key] = raw
         elif section == 'pool' and key == 'cross_realm':
             val = str(raw or '').strip().lower() or 'off'
             if val not in ('off', 'merge', 'cn_first'):
@@ -2713,7 +2905,7 @@ def _settings_except_watched(cfg: dict) -> str:
     rest.pop('prompt', None)
     pool = rest.get('pool', {})
     if isinstance(pool, dict):
-        rest['pool'] = {k: v for k, v in pool.items() if k != 'single_account'
+        rest['pool'] = {k: v for k, v in pool.items() if k not in ('single_account', 'active_account_limit')
                         and not (k == 'expiring_first' and v is False)}
     return json.dumps(rest, sort_keys=True)
 
@@ -2755,7 +2947,22 @@ def save_upstream_config(patch: dict, *, include_model_prompts: bool = False) ->
     pool = patch.get('pool', {})
     if not isinstance(pool, dict) or ('pool' in patch and not isinstance(cfg.get('pool', {}), dict)):
         raise ValueError('pool 必须是 JSON 对象')
+    if any(k != k.casefold() and k.casefold() in ('pool', 'expected_active_account_limit') for k in patch):
+        raise ValueError('请使用小写的 pool 和 expected_active_account_limit 字段名')
     saved_pool = cfg.get('pool', {})
+    # 重新序列化会把重复的键合并，不能在修改其他字段时顺带改写接单上限。
+    if ((isinstance(cfg, _DuplicateKeys) and 'pool' in cfg.duplicates)
+            or (isinstance(saved_pool, _DuplicateKeys) and 'active_account_limit' in saved_pool.duplicates)):
+        raise ValueError('上游配置中的 pool 或 active_account_limit 重复，请先检查配置文件')
+    if 'active_account_limit' in pool and any(k != 'pool' and k.casefold() == 'pool' for k in cfg):
+        raise ValueError('上游配置中的 pool 字段名必须小写，请先检查配置文件')
+    if 'expected_active_account_limit' in patch:
+        expected = patch['expected_active_account_limit']
+        if 'active_account_limit' not in pool or not _valid_active_count(expected):
+            raise ValueError('expected_active_account_limit 必须与 pool.active_account_limit 一起提交，且为 0 到 100 的整数')
+        actual = saved_pool.get('active_account_limit', 0)
+        if not _valid_active_count(actual) or actual != expected:
+            raise UpstreamConfigConflict('固定接单人数已被其他操作修改，请刷新页面后重试')
     for switch, label in (('single_account', '单账号'), ('expiring_first', '临期积分优先')):
         guard = 'expected_' + switch
         if guard in patch:
@@ -2764,10 +2971,10 @@ def save_upstream_config(patch: dict, *, include_model_prompts: bool = False) ->
                 raise ValueError(f'{guard} 必须是与 pool.{switch} 一起提交的布尔值')
             if saved_pool.get(switch, False) is not expected:
                 raise UpstreamConfigConflict(f'{label}设置已被其他操作修改，请刷新页面后重试')
-    for field in ('single_account', 'expiring_first', 'expiring_soon'):
+    for field in ('single_account', 'active_account_limit', 'expiring_first', 'expiring_soon'):
         if field in pool and any(k.casefold() == field and k != field for k in saved_pool):
             raise ValueError(f'上游配置中的 pool.{field} 字段名必须小写，请先检查配置文件')
-    watched = 'single_account' in pool or 'prompt' in patch
+    watched = 'single_account' in pool or 'active_account_limit' in pool or 'prompt' in patch
     previous = _settings_except_watched(cfg) if watched else None
 
     for field in _EDITABLE_SECTIONS:
@@ -2856,6 +3063,10 @@ def save_upstream_config(patch: dict, *, include_model_prompts: bool = False) ->
     if (include_model_prompts and 'prompt' in patch
             and result.get('prompt_revision') != _prompt_revision(cfg['prompt'])):
         raise UpstreamConfigConflict('未能确认本次提示词已保存，请刷新页面后重新核对')
+    if 'active_account_limit' in pool:
+        actual = result.get('pool', {}).get('active_account_limit')
+        if not _valid_active_count(actual) or actual != pool['active_account_limit']:
+            raise UpstreamConfigConflict('未能确认本次固定接单人数已保存，请刷新页面后重新核对')
     if watched and previous == _settings_except_watched(cfg):
         result['_watched_only'] = True
     return result

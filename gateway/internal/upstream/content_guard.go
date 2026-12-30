@@ -133,7 +133,7 @@ func transformContentStream(r io.Reader, tt *ThinkTag, mr *MarkupRepair) io.Read
 				for _, part := range parts {
 					frameObj = nil
 					if json.Unmarshal([]byte(part), &frameObj) != nil {
-						_, _ = fmt.Fprintf(pw, "data: %s\n\n", part)
+						_, _ = io.WriteString(pw, line)
 						continue
 					}
 					// 若该帧是合成帧模板且无 delta（仅 usage/finish），原样保留透传。
@@ -208,7 +208,7 @@ func transformContentStream(r io.Reader, tt *ThinkTag, mr *MarkupRepair) io.Read
 						_ = writeObj(frameObj)
 					}
 				}
-			} else if trimmed != "" {
+			} else {
 				_, _ = io.WriteString(pw, line)
 			}
 			if err != nil {
