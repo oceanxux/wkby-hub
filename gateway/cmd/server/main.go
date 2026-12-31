@@ -219,6 +219,8 @@ func main() {
 		scheduleSeed = cfg.AuthDir
 	}
 	sch := scheduler.New(scheduler.Config{
+		AuthDir:                cfg.AuthDir,
+		StateFile:              cfg.StateFile,
 		AccountDelayMinSeconds: cfg.Schedule.AccountDelayMinSeconds,
 		AccountDelayMaxSeconds: cfg.Schedule.AccountDelayMaxSeconds,
 		RandomDelayMinutes:     cfg.Schedule.RandomDelayMinutes,
