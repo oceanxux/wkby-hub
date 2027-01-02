@@ -22,8 +22,8 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 
 from .. import config, db, security
 from ..iputil import client_ip
-from ..services import proxyroutes as routesvc
-from ..services import proxyrefresh, reload
+from ..services import chatproxy, proxyroutes as routesvc
+from ..services import proxyrefresh, reload, wb2api
 from . import accounts as accounts_router
 
 router = APIRouter(prefix='/api', tags=['proxies'])
@@ -62,6 +62,11 @@ async def _write_route(action: Callable[..., dict], *args, **kwargs) -> dict:
     return result
 
 
+async def _chat_proxy_reload() -> dict:
+    """与 _write_route 一致：重载调度在请求事件循环内执行（#419、#594）。"""
+    return await reload.proxy_routes_changed()
+
+
 @router.get('/proxy-routes')
 def list_proxy_routes(upstream_id: int | None = Query(None),
                       user: dict = Depends(security.require_session_admin)) -> dict:
@@ -73,16 +78,20 @@ def list_proxy_routes(upstream_id: int | None = Query(None),
     """
     auth_dir = _auth_dir(upstream_id)
     routes = routesvc.list_routes(auth_dir)
+    threshold = config.proxy_routing_config()['max_accounts_per_exit']
     for item in routes:
         # 一条线路上挂太多账号是风控特征（同一个出口 IP 上的号会被上游按 IP 聚类），
-        # 界面据此给出提示，阈值 3。
-        item['shared_warning'] = item['bound'] >= 3
+        # 界面据此给出提示，阈值可配（wb routing.max_accounts_per_exit，默认 3）。
+        item['shared_warning'] = item['bound'] >= threshold
+    pool = routesvc.pool_settings()
     return {
         'routes': routes,
         'default': config.DEFAULT_ACCOUNT_PROXY,
         'schemes': list(routesvc.SCHEMES),
         'bound_total': sum(item['bound'] for item in routes),
-        'pool': routesvc.pool_settings(),
+        'pool': pool,
+        'capacity': pool['capacity'],
+        'routing': pool['routing'],
         'probe_daily': proxyrefresh.get_enabled(),
     }
 
@@ -92,6 +101,7 @@ async def create_proxy_route(request: Request, body: dict = Body(...),
                              user: dict = Depends(security.require_session_admin)) -> dict:
     item = await _write_route(routesvc.upsert, body.get('name'), body.get('url'),
                               weight=body.get('weight'), enabled=body.get('enabled'),
+                              priority=body.get('priority'),
                               allow_overwrite=False)
     await asyncio.to_thread(security.audit, user, 'create_proxy_route', item['name'],
                             f'地址 {item["masked"]}；来源 {client_ip(request)}')
@@ -115,7 +125,7 @@ async def update_proxy_route(name: str, request: Request, body: dict = Body(...)
                                 f'来源 {client_ip(request)}')
         return item
     item = await _write_route(routesvc.upsert, name, body.get('url'), weight=body.get('weight'),
-                              enabled=body.get('enabled'))
+                              enabled=body.get('enabled'), priority=body.get('priority'))
     await asyncio.to_thread(security.audit, user, 'update_proxy_route', item['name'],
                             f'地址 {item["masked"]}；来源 {client_ip(request)}')
     return item
@@ -242,14 +252,61 @@ def save_proxy_pool(request: Request, body: dict = Body(...),
         result = routesvc.save_pool_settings(body)
     except routesvc.RouteError as exc:
         raise _wrap(exc) from exc
+    routing = result.get('routing') or {}
     security.audit(user, 'update_proxy_pool', '',
                    f'enabled={result["enabled"]}；策略={result["strategy"]}；'
-                   f'间隔={result["interval_seconds"]}s；来源 {client_ip(request)}')
+                   f'间隔={result["interval_seconds"]}s；'
+                   f'inference={routing.get("inference_mode")}；'
+                   f'account={routing.get("account_mode")}；'
+                   f'来源 {client_ip(request)}')
     return result
 
 
 # ── 全局出口代理 ─────────────────────────────────────────────
 # 存面板设置（key: http_proxy / update_proxy），空串 = 清除（回落到环境变量）。
+@router.get('/settings/chat-proxy')
+async def get_chat_proxy(user: dict = Depends(security.require_session_admin)) -> dict:
+    """聊天（生成）请求是否走账号绑定 SOCKS5：优先读上游运行期实际值。"""
+    return await chatproxy.read_effective_state()
+
+
+@router.put('/settings/chat-proxy')
+async def save_chat_proxy(request: Request, body: dict = Body(...),
+                          user: dict = Depends(security.require_session_admin)) -> dict:
+    """保存聊天生成开关：写 upstream.inference_direct，并按挂载方式热重载/重启。
+
+    body: {chat_uses_socks: bool}。开启 = 聊天走账号绑定 SOCKS5（inference_direct=false），
+    关闭 = 聊天直连（inference_direct=true）。账号任务不受影响，始终走绑定 SOCKS5。
+    """
+    try:
+        state = await asyncio.to_thread(chatproxy.save_state, body.get('chat_uses_socks'))
+    except (FileNotFoundError, wb2api.UpstreamConfigConflict) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except OSError as exc:
+        path = config.UPSTREAM_CONFIG
+        raise HTTPException(
+            status_code=409,
+            detail=(f'上游配置文件写不进去：{path}（{exc}）。请确认面板进程对该文件所在目录'
+                    '有写权限（容器部署注意不要以 :ro 挂载）。')) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    saved_stamp = config._inference_config_stamp()
+    security.audit(user, 'update_chat_proxy', '',
+                   f"chat_uses_socks={state.get('chat_uses_socks')}；"
+                   f"inference_direct={state.get('inference_direct')}；来源 {client_ip(request)}")
+    result = await _chat_proxy_reload()
+    # 上游热重载前（单文件挂载/等待 5s/环境变量覆盖）运行期实际值可能与刚写入的
+    # config 不同；返回运行期生效状态与 config 值，避免前端把“写入成功”误报成
+    # “已生效”。
+    try:
+        effective = await chatproxy.effective_state_after_save(state, saved_stamp=saved_stamp)
+    except wb2api.UpstreamConfigConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    chatproxy.note_saved_state(effective)
+    # 首次探测失败也带等待标记，前端才会继续轮询。
+    return {**chatproxy.display_state(effective), **result}
+
+
 @router.get('/settings/proxy')
 def get_proxy_settings(user: dict = Depends(security.require_session_admin)) -> dict:
     """当前出口代理配置（脱敏）+ 生效来源。"""
@@ -282,31 +339,31 @@ def save_proxy_settings(request: Request, body: dict = Body(...),
     传空串表示清除（回落到环境变量）。
     """
     changed: list[str] = []
+    settings = {}
     if 'global_proxy_enabled' in body:
-        db.set_setting('global_proxy_enabled', bool(body.get('global_proxy_enabled')))
-        changed.append(f"global_proxy_enabled={bool(body.get('global_proxy_enabled'))}")
+        if not isinstance(body['global_proxy_enabled'], bool):
+            raise HTTPException(status_code=400, detail='全局代理启用状态必须是布尔值')
+        settings['global_proxy_enabled'] = body['global_proxy_enabled']
+        changed.append(f"global_proxy_enabled={body['global_proxy_enabled']}")
     for field, key in (('http_proxy', 'http_proxy'), ('update_proxy', 'update_proxy')):
         if field not in body:
             continue
-        raw = str(body.get(field) or '').strip()
+        if not isinstance(body[field], str):
+            raise HTTPException(status_code=400, detail=f'{field} 必须是代理地址字符串，传空串可清除')
+        raw = body[field].strip()
         if not raw:
-            db.set_setting(key, '')
+            settings[key] = ''
             changed.append(f'{field}=清除')
             continue
         stored = str(db.get_setting(key, '') or '')
-        if routesvc.MASK in raw:
-            if not stored:
-                # 没存过密码时 `***` 无从还原：明确拒绝，而不是存进一个假地址
-                raise HTTPException(status_code=400,
-                                    detail=f'{field} 里还有 ***，请粘贴完整地址')
-            raw = routesvc.keep_secret(raw, stored)
         try:
-            value = routesvc.normalize_url(raw)
+            value = routesvc.normalize_edited_url(raw, stored)
         except routesvc.RouteError as exc:
             raise HTTPException(status_code=400, detail=f'{field} 无效：{exc}') from exc
-        db.set_setting(key, value)
+        settings[key] = value
         changed.append(f'{field}={_masked(value)}')
     if changed:
+        routesvc.save_proxy_settings(settings)
         security.audit(user, 'update_proxy_settings', '',
                        f'{"；".join(changed)}；来源 {client_ip(request)}')
     return get_proxy_settings(user)

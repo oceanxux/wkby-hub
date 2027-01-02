@@ -19,7 +19,7 @@ function setup(path = '/panel/accounts') {
   const calls = [];
   api.http.defaults.adapter = config => new Promise((resolve, reject) => {
     calls.push({
-      url: config.url,
+      url: config.url, timeout: config.timeout, signal: config.signal,
       ok: (data = {ok: true}) => resolve({status: 200, data, headers: {}, config}),
       fail(status, data, headers = {}) {
         const response = {status, data, headers: new AxiosHeaders(headers), config};
@@ -131,4 +131,36 @@ test('tab changes invalidate old 401s before the next check, and a gateway page 
   await assert.rejects(logout, /login.unconfirmedLogout/);
   assert.equal(location.href, location.pathname);
   assert.equal(cache.size, 1);
+});
+
+test('credit queue status reads have a short timeout and stale reads can be aborted', async () => {
+  const {api, calls, cache, location} = setup();
+  const controller = new AbortController();
+  const request = api.accountApi.creditQueue(controller.signal);
+  assert.equal(calls[0].url, '/api/accounts/credit-queue');
+  assert.equal(calls[0].timeout, 12000);
+  assert.equal(calls[0].signal, controller.signal);
+  controller.abort();
+  calls[0].fail(401, {}, marker);
+  await assert.rejects(request, axios.isCancel);
+  assert.equal(cache.size, 1);
+  assert.equal(location.href, location.pathname);
+});
+
+test('credit queue rejects empty or proxy responses even when HTTP succeeded', async () => {
+  const {api: {accountApi}, calls} = setup();
+  const plan = {revision: '', enabled: false, slots: 2, threshold: 0, interval_minutes: 5};
+  const status = {plan, running: false, restoring: false, groups: []};
+  for (const operation of [accountApi.creditQueue, () => accountApi.saveCreditQueue(plan),
+    accountApi.runCreditQueue, accountApi.restoreCreditQueue]) {
+    for (const body of [null, '', '<html>login</html>', {ok: true}, {...status, plan: null},
+      {...status, running: 'false'}, {...status, groups: [null]}]) {
+      const request = operation();
+      calls.at(-1).ok(body);
+      await assert.rejects(request, /creditQueue/);
+    }
+    const request = operation();
+    calls.at(-1).ok(status);
+    assert.deepEqual(await request, status);
+  }
 });

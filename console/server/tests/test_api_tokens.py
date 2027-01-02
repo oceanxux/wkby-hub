@@ -313,6 +313,7 @@ class WriteEndpointScopeMatrixTest(unittest.TestCase):
         'POST /api/proxy-routes/{name}/accounts',
         'POST /api/proxy-routes/{name}/auto-assign',
         'PUT /api/settings/proxy-pool',
+        'PUT /api/settings/chat-proxy',
         'PUT /api/settings/proxy-probe',
         'POST /api/proxy-routes/probe',
         # Upstash 连通性测试：会拿**已保存的 Token** 向外部发请求（审计 2026-10-18），
@@ -352,6 +353,8 @@ class WriteEndpointScopeMatrixTest(unittest.TestCase):
         # 面板前做」的动作，令牌（哪怕是管理员令牌）不行。导出虽然也是只对会话
         # 开放，但它是**读**接口，本清扫只看写接口，另见 ExportRequiresSessionTest。
         'POST /api/accounts/upload',
+        # 网关策略同时影响默认上游和同址分组，只有管理员会话能改写共享配置。
+        'PUT /api/accounts/routing',
         # PostgreSQL 异地备份：配置里带着能写整库的数据库凭据；导出会把全部数据
         # （含密钥哈希、请求日志）复制出去，恢复会**覆盖本地库**。三条都远超
         # 只读令牌该有的权限，与 /api/system/update 同级，只对会话开放。

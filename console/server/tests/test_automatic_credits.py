@@ -14,8 +14,8 @@ from unittest import mock
 import httpx
 
 from server import config, db, upstreamsvc
-from server.routers import accounts
-from server.services import accountrisk, credits, grouppool, pgsync, renew, tencent, wb2api
+from server.routers import accounts, stats
+from server.services import accountrisk, creditqueue, credits, grouppool, pgsync, poolbalance, renew, tencent, wb2api
 from server.services.filelock import refresh_lock
 from server.services.refreshwait import RefreshWait
 
@@ -63,6 +63,141 @@ class AutomaticCreditsTest(unittest.IsolatedAsyncioTestCase):
 
     async def read(self, force=False, filename=None):
         return await accounts.refresh_all_credits(force, None, filename, {'role': 'admin' if force else 'viewer'})
+
+    def receipt(self, uid, **changes):
+        return {'uid': uid, 'realm': 'cn', 'manual_disabled': True, 'manual_reason': '面板手动停用',
+                'checkin_at': self.now, 'checkin_scope': wb2api.gateway_billing_scope(uid, 'cn', ''),
+                'refresh_succeeded_at': 0, **changes}
+
+    async def test_manual_stop_reconciles_gateway_checkin_once_even_after_cache_expiry(self):
+        path, _ = self.write('stopped')
+        before = path.read_bytes()
+        self.now -= 1
+        self.assertEqual((await self.read())['credits']['stopped'], 23)
+        self.now += 1
+        receipt = self.receipt('stopped', credits=99999)
+        self.pool['accounts'] = [receipt]
+        self.responses['stopped'] = httpx.Response(200, json={
+            'code': 0, 'data': {'Accounts': [{'CapacityRemain': 123, 'CapacityUnit': 'credits'}]},
+        })
+        with mock.patch.object(poolbalance, 'publish') as publish, \
+                mock.patch.object(wb2api, 'set_manual_disabled') as toggle, \
+                mock.patch.object(tencent, 'checkin') as sign:
+            replies = await asyncio.gather(*(self.read() for _ in range(3)))
+            self.assertTrue(all(r['credits']['stopped'] == 123 for r in replies))
+            self.assertEqual(sum(bool(r['meta']['stopped'].get('income_recorded')) for r in replies), 1)
+            self.assertEqual(self.sent, {'stopped': 2})
+            self.now += 61
+            credits.invalidate()  # 模拟重启，持久化的同一份账单已覆盖这次签到。
+            repeat = await self.read()
+            self.assertEqual((repeat['skipped'], repeat['failed']), (1, []))
+            self.assertFalse(repeat['meta']['stopped'].get('income_recorded'))
+            self.assertEqual(self.sent, {'stopped': 2})
+            publish.assert_not_called()
+            toggle.assert_not_awaited()
+            sign.assert_not_awaited()
+        self.assertTrue(receipt['manual_disabled'])
+        self.assertEqual(path.read_bytes(), before)
+        self.assertTrue(accounts._checkin_block_reason(receipt))
+        self.assertFalse((await self.read(True, path.name))['meta']['stopped'].get('income_recorded'))
+        self.assertEqual(stats.credits_flow(7, 'cn')['total']['income'], 100)
+        self.assertEqual(stats.credits_flow(7, 'global')['total']['income'], 0)
+        self.assertEqual(db.count_checkin_logs(), 0)
+
+    async def test_checkin_during_a_slow_bill_and_a_same_second_bill_still_need_one_lookup(self):
+        self.now = accounts._today_start() + 3600
+        self.write('slow')
+        self.write('same')
+
+        async def delayed(_):
+            self.now += 1
+            self.pool['accounts'].append(self.receipt('slow'))
+            self.now += 1
+            return True, 23, 'ok', []
+
+        self.now -= 2
+        with mock.patch.object(tencent, 'fetch_credits', side_effect=delayed):
+            await self.read(filename='workbuddy-slow.json')
+        await self.read(filename='workbuddy-same.json')
+        self.pool['accounts'].append(self.receipt('same'))
+        with mock.patch.object(tencent, 'fetch_credits', return_value=(True, 123, 'ok', [])) as fetch:
+            await asyncio.gather(self.read(), self.read())
+            credits.invalidate()
+            await self.read()
+            self.assertEqual(fetch.await_count, 2)
+        self.assertEqual(stats.credits_flow(7, 'cn')['total']['income'], 200)
+
+    async def test_new_package_counts_even_when_net_balance_is_flat_and_uid_has_another_bill(self):
+        self.write('shared')
+        self.now -= 1
+        old = [{'at': self.now + 1, 'amount': 100}]
+        with mock.patch.object(tencent, 'fetch_credits', return_value=(True, 100, 'ok', old)):
+            await self.read()
+        self.now += 1
+        self.pool['accounts'] = [self.receipt('shared', credits=100)]
+        other = credits._billing_scope({}, self.root / 'other')
+        credits.record_balance('shared', '', 900, scope=other, checkin_through=self.now)
+        new = [{'at': self.now + 86400, 'amount': 100, 'created': self.now}]
+        with mock.patch.object(tencent, 'fetch_credits', return_value=(True, 100, 'ok', new)) as fetch:
+            self.assertTrue((await self.read())['meta']['shared']['income_recorded'])
+            credits.invalidate()
+            await self.read()
+            fetch.assert_awaited_once()
+        self.assertEqual(stats.credits_flow(7, 'cn')['total']['income'], 100)
+
+    async def test_manual_receipt_requires_a_current_supported_unblocked_account(self):
+        for uid, changes in {
+            'missing': {'checkin_at': None}, 'future': {'checkin_at': self.now + 1},
+            'old': {'checkin_at': accounts._today_start() - 1}, 'other': {'checkin_scope': 'other'},
+            'stale': {'refresh_succeeded_at': self.now},
+            'paused': {'refresh_risk': {'paused': True}}, 'review': {'refresh_risk': {'needs_review': True}},
+            'disabled': {'disabled': True}, 'revoked': {'disabled': True, 'disabled_reason': '401 token revoked'},
+            'queue': {'manual_reason': creditqueue._PREFIX + '余额 99'},
+            'expired': {}, 'renamed': {}, 'skip': {}, 'dead': {},
+            'team': {'checkin_scope': wb2api.gateway_billing_scope('team', 'cn', 'test-enterprise')},
+        }.items():
+            path, raw = self.write(uid, disabled=uid == 'renamed', expired=uid == 'expired',
+                                   enterprise='test-enterprise' if uid == 'team' else '')
+            if uid == 'skip':
+                path.write_text(json.dumps(dict(raw, skip_tasks=True)), encoding='utf-8')
+            self.pool['accounts'].append(self.receipt(uid, **changes))
+        db.set_setting(credits._SESSION_DEAD_KEY, {'dead': self.now})
+        result = await self.read()
+        self.assertEqual((result['total'], result['skipped'], result['failed']), (0, len(self.pool['accounts']), []))
+        self.assertFalse(self.sent)
+        self.assertFalse(credits.snapshot_entries()['accounts'])
+
+    async def test_checkin_receipt_is_discarded_when_tasks_are_turned_off_while_waiting(self):
+        path, raw = self.write('changed')
+        self.pool['accounts'] = [self.receipt('changed')]
+
+        def change(*_):
+            path.write_text(json.dumps(dict(raw, skip_tasks=True)), encoding='utf-8')
+            return ''
+
+        with mock.patch.object(credits, '_credit_hold', side_effect=change):
+            self.assertFalse((await self.read())['succeeded'])
+        self.assertFalse(self.sent)
+
+    async def test_manual_checkin_waits_after_failure_and_first_balance_only_sets_baseline(self):
+        self.write('new')
+        self.pool['accounts'] = [self.receipt('new', credits=5555)]
+        self.pool['status_error'] = 'incomplete'
+        self.assertEqual((await self.read())['skipped'], 1)
+        self.assertFalse(self.sent)
+        del self.pool['status_error']
+        self.responses['new'] = httpx.Response(429, headers={'Retry-After': '120'})
+        self.assertEqual(len((await self.read())['failed']), 1)
+        self.responses.clear()
+        self.now += 61
+        await self.read()
+        self.assertEqual(self.sent, {'new': 1})
+        self.now += 60
+        result = await self.read()
+        self.assertEqual(result['credits']['new'], 23)
+        self.assertFalse(result['meta']['new'].get('income_recorded'))
+        self.assertEqual(self.sent, {'new': 2})
+        self.assertEqual(stats.credits_flow(7, 'cn')['total']['income'], 0)
 
     async def test_auto_skip_and_recheck_only_when_requested(self):
         self.write('expired', expired=True)

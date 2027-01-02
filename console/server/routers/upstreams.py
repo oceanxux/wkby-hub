@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field, StrictBool, model_validator
 
 from .. import security, upstreamsvc
 from ..iputil import client_ip
-from ..services import accountcache, wb2api
+from ..services import accountcache, grouppool, wb2api
 
 router = APIRouter(prefix='/api/upstreams', tags=['upstreams'])
 
@@ -26,6 +26,8 @@ class _LocalPoolOptions(BaseModel):
     @model_validator(mode='before')
     @classmethod
     def reject_runtime_state(cls, value: object) -> object:
+        if isinstance(value, dict) and 'local_cache_guard' in value:
+            raise HTTPException(status_code=422, detail='缓存保护状态只能通过专用接口修改')
         if isinstance(value, dict) and 'local_pin_state' in value:
             # 不把请求中的运行状态或同一表单里的 api_key 回显到校验错误。
             raise HTTPException(status_code=422, detail='固定接单的运行状态不能直接修改')
@@ -119,12 +121,17 @@ def create_upstream(body: UpstreamIn, request: Request,
 def update_upstream(upstream_id: int, body: UpstreamPatch, request: Request,
                     user: dict = Depends(security.require_session_admin)) -> dict:
     patch = body.model_dump(exclude_unset=True)
+    current = upstreamsvc.get_upstream(upstream_id)
+    if current is None:
+        raise HTTPException(status_code=404, detail='上游不存在')
     try:
         updated = upstreamsvc.update_upstream(upstream_id, patch)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not updated:
         raise HTTPException(status_code=404, detail='上游不存在')
+    if current.get('auth_dir') and grouppool._group_key(current) != grouppool._group_key(updated):
+        grouppool.forget_group(current)
     # 审计里不写 api_key（可能只是改了个名字），只记改了哪些字段
     security.audit(user, 'update_upstream', updated['name'],
                    f"id={updated['id']}；字段={','.join(sorted(patch)) or '无'}；"
@@ -164,6 +171,8 @@ def delete_upstream(upstream_id: int, request: Request,
                         '（直接删会让那些密钥的请求全部报「上游不存在」）'),
             )
         raise HTTPException(status_code=404, detail='上游不存在')
+    if str(upstream.get('auth_dir') or '').strip():
+        grouppool.forget_group(upstream)
     security.audit(user, 'delete_upstream', str(upstream_id), f'来源 {client_ip(request)}')
     accountcache.clear()
     return {'ok': True}

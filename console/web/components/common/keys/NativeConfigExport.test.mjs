@@ -201,6 +201,24 @@ test('unrestricted keys discard late results after version and client changes', 
   assert.ok(button('keys.exportBtn'));
 });
 
+for (const bound of ['cn', '', 'global']) {
+  test('Codex compatibility notice follows the selected target and key scope: ' + (bound || 'both'), async t => {
+    const {create, target, requests, button} = await mount(t, {bound});
+    const hasNotice = () => document.body.textContent.includes('keys.exportCodexCnHint');
+    await create();
+    assert.equal(hasNotice(), false);
+    await target('ccswitch-codex');
+    assert.equal(hasNotice(), bound !== 'global');
+    assert.ok(document.body.textContent.includes('keys.exportHint'));
+    assert.ok(button('keys.exportBtn'));
+    assert.ok(button('keys.importBtn'));
+    assert.ok(!document.body.innerHTML.includes(token));
+    await target('zcode');
+    assert.equal(hasNotice(), false);
+    assert.equal(requests.length, 0);
+  });
+}
+
 test('legacy exports retain client settings, models and import controls', async t => {
   const {button, create, target, click, requests} = await mount(t, {
     respond: ({client, app}) => ({client, settings_config: {app}, provider: {client}}),

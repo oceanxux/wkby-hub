@@ -1,6 +1,7 @@
 """#627 使用临时账号、内存设置和模拟 HTTP 账单验证队列，不访问真实服务。"""
 from __future__ import annotations
 
+import asyncio
 from decimal import Decimal
 import json
 import os
@@ -74,6 +75,57 @@ class QueueVerificationTests(unittest.IsolatedAsyncioTestCase):
         await self.q.run_once()
         self.assertEqual([uid for uid, *_ in self.requests], ['0', '1'])
         self.assertFalse(self.q.writes)
+
+    async def test_eight_accounts_with_decimal_balance_and_seven_disabled_snapshots(self):
+        # #664 同样的列表外观可能是手动停用，也可能是队列候补。只以后者的回显授权补位。
+        responses = {str(i): _bill(str(800 + i)) for i in range(1, 8)}
+        responses['0'] = _bill('2029.1')
+        responses['0']['CreditGroups'][0]['CycleUsedCapacity'] = '970.899999999999999999999999999999999998'
+        self.bills(responses)
+        pool = self.q.pool[self.q.default['base_url']]
+        for i in range(1, 8):
+            pool[str(i)].update(manual_disabled=True, manual_reason='人工停用', credits=800 + i)
+        result = await self.q.run_once()
+        self.assertEqual([uid for uid, *_ in self.requests], ['0'])
+        self.assertEqual(result['last_round']['active'], 1)
+        self.assertEqual(result['last_round']['unknown'], 0)
+        self.assertFalse(self.q.writes)
+
+        for i in range(1, 8):
+            pool[str(i)].update(manual_disabled=False, manual_reason='')
+        self.q.save(slots=1)
+        result = await self.q.run_once()
+        self.assertEqual((result['managed'], result['last_round']['active']), (7, 1))
+        self.q.writes.clear()
+        self.requests.clear()
+        self.q.save(slots=2)
+        responses['7'] = _bill('0')  # 上游快照最高，实际余额已用完。
+        result = await self.q.run_once()
+        self.assertEqual([uid for uid, *_ in self.requests], ['0', '7', '6'])
+        self.assertEqual([w[:2] for w in self.q.writes], [('6', False)])
+        self.assertEqual((result['managed'], result['last_round']['active']), (6, 2))
+
+    async def test_trickling_bill_stops_at_whole_request_timeout_and_releases_checks(self):
+        cancelled = asyncio.Event()
+
+        class Trickle(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                try:
+                    while True:
+                        yield b' '
+                        await asyncio.sleep(0.01)
+                finally:
+                    cancelled.set()
+
+        self.bills({'a': httpx.Response(200, stream=Trickle()), 'b': _bill('1500')})
+        self.q.patch(queue, '_balance_timeout', lambda: 0.5)
+        result = await asyncio.wait_for(self.q.run_once(), timeout=4)
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual([uid for uid, *_ in self.requests], ['a', 'b'])
+        self.assertEqual(result['last_round']['unknown_reasons'], {'timeout': 1})
+        self.assertEqual(result['last_round']['active'], 2)
+        self.assertFalse(self.q.writes)
+        self.assertFalse(credits._pending_checks)
 
     async def test_frozen_and_exclusive_balances_do_not_qualify_for_general_threshold(self):
         bill = _bill('1300')

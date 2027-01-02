@@ -37,6 +37,7 @@ import {modelApi} from '@/lib/api';
 import {useAsyncAll} from '@/lib/use-async-data';
 import {useRealm} from '@/lib/realm-context';
 import {notify} from '@/lib/toast';
+import {tp} from '@/lib/i18n';
 import {useT} from '@/lib/i18n/provider';
 import {cn} from '@/lib/utils';
 import type {CatalogModel, ModelCatalog} from '@/lib/types';
@@ -152,7 +153,39 @@ function sourceLabel(source: string, fallback: string, t: (key: string) => strin
   return key ? t(key) : fallback;
 }
 
-/** 一张统计卡（统一的 StatCard）：模型页只关心数值与副文案。 */
+/** HTTP 200 也可能表示所有目录来源均不可用；保留诊断，但不把它当成空目录。 */
+class CatalogUnavailable extends Error {
+  constructor(readonly failures: string[], readonly retryAfter?: number, readonly cached = false) {
+    super('Model catalog unavailable');
+  }
+}
+
+function CatalogFailures({failures, retryAfter}: {failures: string[]; retryAfter?: number}) {
+  const t = useT();
+  const waiting = typeof retryAfter === 'number' && retryAfter > 0;
+  if (!failures.length && !waiting) return null;
+  return (
+    <div className="space-y-2 rounded-[16px] bg-muted/60 px-3.5 py-2.5 text-xs text-muted-foreground">
+      {waiting && <p>{t('models.retryAfter', {n: retryAfter})}</p>}
+      {!!failures.length && (
+        <details>
+          <summary className="cursor-pointer select-none">
+            {t('models.failureLog', {n: failures.length})}
+          </summary>
+          <ul className="mt-2 list-disc space-y-1 pl-4 leading-5">
+            {failures.map((e, i) => (
+              <li key={i} className="break-words">{e.split(' · ').map(tp).join(' · ')}</li>
+            ))}
+          </ul>
+        </details>
+      )}
+      <div className="flex flex-wrap gap-x-4 gap-y-1">
+        <Link className="underline underline-offset-4" href="/accounts">{t('nav.accounts')}</Link>
+        <Link className="underline underline-offset-4" href="/settings/upstream">{t('settings.tabUpstream')}</Link>
+      </div>
+    </div>
+  );
+}
 
 export default function ModelsPage() {
   const t = useT();
@@ -176,7 +209,7 @@ export default function ModelsPage() {
    * 用 ref 而不是 state：它描述的是**下一次请求**要不要绕缓存，不参与渲染，也不该
    * 触发重渲染；放 state 里还容易被误放进依赖数组，造成「一改就重新取数」。
    */
-  const forceNext = useRef(false);
+  const request = useRef({force: false, cached: false});
 
   /**
    * 模型目录 = 这一页的**主数据**，接统一状态系统。
@@ -189,11 +222,39 @@ export default function ModelsPage() {
    * 失败时渲染的是 `EmptyState`（没有「重试」），加载中是一行纯文本——两者长得
    * 都很像空态，用户分不清「在取」「取不到」「确实没有」。
    */
-  const {values, isInitialLoading, isInitialFailed, isRefreshing, reload} = useAsyncAll({
-    catalog: () => modelApi.catalog(realm, forceNext.current),
+  const {values, errors, isInitialLoading, isInitialFailed, isRefreshing, reload} = useAsyncAll({
+    catalog: async () => {
+      // 发出即消费。不能让在途的手动拉取把下一版本的首屏请求也变成强制刷新。
+      const current = request.current;
+      const force = current.force;
+      current.force = false;
+      const result = await modelApi.catalog(realm, force);
+      const failures = Array.isArray(result?.errors)
+        ? result.errors.filter(e => typeof e === 'string' && e.trim()) : [];
+      if (!result?.source || typeof result.source !== 'string' || result.source === 'none' || !Array.isArray(result.models)
+          || !Array.isArray(result.summary?.series)
+          || result.models.some(m => !m || typeof m.id !== 'string' || !m.id.trim()
+            || typeof m.series !== 'string' || (m.name != null && typeof m.name !== 'string')
+            || !Array.isArray(m.efforts) || m.efforts.some(e => typeof e !== 'string'))) {
+        throw new CatalogUnavailable(failures, result?.retry_after, result?.cached);
+      }
+      current.cached = result.cached;
+      return {...result, errors: failures};
+    },
   }, [realm]);
 
   const data: ModelCatalog | null = values.catalog ?? null;
+  const catalogError = errors.catalog;
+  const unavailable = catalogError instanceof CatalogUnavailable;
+  // 网络失败时没有本轮的目录诊断，不能把上次的回退原因当成本次故障。
+  const failures = unavailable ? catalogError.failures : (catalogError ? [] : data?.errors ?? []);
+  const retryAfter = unavailable ? catalogError.retryAfter : (catalogError ? undefined : data?.retry_after);
+  const diagnostics = (
+    <>
+      {unavailable && catalogError.cached && <p className="text-xs text-muted-foreground">{t('models.refetchCached')}</p>}
+      <CatalogFailures failures={failures} retryAfter={retryAfter} />
+    </>
+  );
 
   /**
    * 切版本时清掉筛选状态，避免「上一版的系列筛选把新版过滤成空」。
@@ -209,6 +270,7 @@ export default function ModelsPage() {
     setKind('all');
     setCap('all');
     setQ('');
+    return () => {request.current = {force: false, cached: false};};
   }, [realm]);
 
   /**
@@ -220,12 +282,8 @@ export default function ModelsPage() {
    * 「正在拉取」，无论取到没取到。（同「密钥」页建完密钥后刷新的写法。）
    */
   const refetch = useCallback(async (): Promise<boolean> => {
-    forceNext.current = true;
-    try {
-      return await reload();
-    } finally {
-      forceNext.current = false;
-    }
+    request.current.force = true;
+    return await reload();
   }, [reload]);
 
   const models = useMemo(() => data?.models ?? [], [data?.models]);
@@ -278,15 +336,22 @@ export default function ModelsPage() {
             variant="outline"
             size="sm"
             className="rounded-full"
-            disabled={isRefreshing}
+            disabled={isInitialLoading || isRefreshing}
             title={t('models.refetchTitle')}
             onClick={async () => {
               // 「进行中」那条提示在拿到结果后**换掉**，而不是留在屏幕上：原先只弹
               // 这条、不看结果，无论成功失败都停在「正在重新拉取模型列表…」，用户
               // 分不清是还在拉、拉到了、还是根本没拉到。
               const pending = notify.info(t('models.refetching'));
+              const current = request.current;
               const done = await refetch();
               notify.dismiss(pending);
+              if (current !== request.current) return;
+              // 非管理员或等待窗口内只读到了缓存，不能提示目录已更新。
+              if (done && current.cached) {
+                notify.info(t('models.refetchCached'));
+                return;
+              }
               if (done) {
                 notify.ok(t('models.refetchDone'), t('models.refetchDoneHint'));
               } else {
@@ -322,7 +387,12 @@ export default function ModelsPage() {
     return (
       <div className="flex flex-col gap-4 md:gap-6">
         {header}
-        {isInitialFailed ? <LoadError variant="page" onRetry={reload} /> : <ModelsSkeleton />}
+        {isInitialFailed ? (
+          <>
+            <LoadError variant="page" onRetry={refetch} hint={unavailable ? t('models.emptyNote') : undefined} />
+            {diagnostics}
+          </>
+        ) : <ModelsSkeleton />}
       </div>
     );
   }
@@ -331,12 +401,15 @@ export default function ModelsPage() {
     <div className="flex flex-col gap-4 md:gap-6" aria-busy={isRefreshing}>
       {header}
 
+      {!!catalogError && <LoadError message={t('models.refetchStale')} />}
+      {diagnostics}
+
       {/* 来源说明：如实标注，不把回退数据说成实时数据 */}
       {data && (
         <div
           className={cn(
             'flex flex-wrap items-center gap-x-2 gap-y-1 rounded-[16px] border px-3.5 py-2.5 text-[11px]',
-            data.source === 'tencent'
+            data.source === 'tencent' && !data.partial
               ? 'border-border bg-muted/60 text-muted-foreground'
               : 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400',
           )}
@@ -346,11 +419,10 @@ export default function ModelsPage() {
           </span>
           {data.via && <span>{t('models.sourceVia', {via: data.via})}</span>}
           {data.cached && <span>{t('models.sourceCached', {n: data.cache_age})}</span>}
-          {data.source !== 'tencent' && (
+          {data.builtin_media && <span>{t('models.builtinMediaNote')}</span>}
+          {(data.partial || data.source === 'upstream') && (
             <span className="basis-full text-[10px] leading-4 opacity-90">
-              {data.source === 'upstream'
-              ? t('models.fallbackNote')
-                : t('models.emptyNote')}
+              {t(data.source === 'upstream' ? 'models.fallbackNote' : 'models.partialNote')}
             </span>
           )}
         </div>
@@ -601,20 +673,6 @@ export default function ModelsPage() {
           </>
         )}
       </section>
-
-      {/* 失败原因：默认收起，供排查（例如某个账号凭证过期） */}
-      {!!data?.errors?.length && (
-        <details className="rounded-[16px] bg-muted/60 px-3.5 py-2.5 text-[11px] text-muted-foreground">
-          <summary className="cursor-pointer select-none">
-            {t('models.failureLog', {n: data.errors.length})}
-          </summary>
-          <ul className="mt-2 space-y-1 font-mono text-[10px] leading-4">
-            {data.errors.map((e, i) => (
-              <li key={i} className="break-all">· {e}</li>
-            ))}
-          </ul>
-        </details>
-      )}
 
       <p className="text-[11px] leading-4 text-muted-foreground">
         {t('models.footnote')}

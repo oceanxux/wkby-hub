@@ -470,7 +470,7 @@ def rate_error(status: int, data: dict, headers) -> dict | None:
     if source is not data and _codes(data) - {'', '0', '200', '400', '429', code}:
         return None
     if (any(node.get('reason') not in (None, '', 'cooling', 'model_cooling') for node in (data, source))
-            or auth_signal(status, json.dumps(data))):
+            or auth_signal(status, json.dumps(data)) or model_rate_conflict(data)):
         return None
     # 旧网关把业务错误放在 error.message，独立分组则返回固定的 6004 摘要。
     inner = {}
@@ -495,10 +495,8 @@ def rate_error(status: int, data: dict, headers) -> dict | None:
             wait = direct
     if not wait:
         wait = _structured_wait(data, source, inner)
-        if not wait and code == '6004':
-            text = (inner or source).get('msg') or (inner or source).get('message')
-            if isinstance(text, str) and not text.lstrip().startswith(('{', '[', '"')):
-                wait = clock_wait(text)
+        if not wait and code in ('6004', '429', 'rate_limit_exceeded'):
+            wait = _envelope_wait(_json_envelope_nodes(data), time.time())
     if code == '6004':
         detail = '6004: 当前模型已达到请求频率限制'
     elif code in ('6020', 'upstream_queue'):
@@ -519,7 +517,11 @@ def rate_error(status: int, data: dict, headers) -> dict | None:
 
 _RESET_CLOCK = re.compile(
     r'(?:将在|reset(?:s)?\s+at)\s*(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})'
-    r'(?:\s*(UTC|GMT|Z)(?:\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?)?)?', re.I)
+    r'(?:\s*[(（]\s*(?:UTC|GMT)\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?\s*[)）]'
+    r'|\s*(?:UTC|GMT)\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?'
+    r'|\s*(?:[(（]\s*(?:UTC|GMT)\s*[)）]|UTC|GMT)'
+    r'|\s*Z'
+    r'|\s*([+-])(\d{1,2}):?(\d{2}))?', re.I)
 
 
 def _positive(value: object) -> int:
@@ -533,21 +535,145 @@ def _structured_wait(*nodes: object) -> int | None:
     return max((wait for wait in waits if 0 < wait <= _DAY), default=None)
 
 
+_RESET_AT_KEYS = ('resetAt', 'reset_at', 'resetAtMs', 'reset_at_ms')
+
+
+def _node_reset_wait(nodes: tuple[dict, ...], now: float) -> int | None:
+    """只接受错误节点中的整数秒或毫秒，不采信浮点、布尔或超过一天的字段。"""
+    for node in nodes:
+        for key in _RESET_AT_KEYS:
+            raw = node.get(key)
+            if type(raw) not in (int, str):
+                continue
+            token = str(raw).strip()
+            if not re.fullmatch(r'[0-9]{1,16}', token):
+                continue
+            value = int(token)
+            if value < 1_000_000_000:
+                continue
+            if key.lower().endswith('ms') or len(token) >= 12:
+                seconds = value / 1000
+            else:
+                seconds = value
+            wait = math.ceil(seconds - now)
+            if 0 < wait <= _DAY:
+                return wait
+    return None
+
+
+def _json_envelope_nodes(data: object) -> tuple[dict, ...]:
+    """只展开已知错误节点和旧网关 error.message 的一层 JSON。"""
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except (ValueError, RecursionError):
+            return ()
+    if (not isinstance(data, dict) or data.get('choices') or data.get('success') is True
+            or (_codes(data) and not chat_failure(data) and data.get('success') is not False)):
+        return ()
+    nodes = [data]
+    error = data.get('error')
+    if isinstance(error, dict):
+        nodes.extend((error, error.get('data')))
+        message = error.get('message')
+        if isinstance(message, str) and message.lstrip().startswith('{'):
+            try:
+                nested = json.loads(message)
+            except (ValueError, RecursionError):
+                nested = None
+            if isinstance(nested, dict) and chat_failure(nested):
+                nodes.extend((nested, nested.get('data')))
+    root_data = data.get('data')
+    if isinstance(root_data, dict):
+        nodes.extend((root_data, root_data.get('error')))
+    return tuple(node for node in nodes if isinstance(node, dict)
+                 and not node.get('choices') and node.get('success') is not True)
+
+
+def model_rate_conflict(data: object) -> str:
+    """6004 只能缩小明确的限流范围，不能盖过拒绝，也不能授权重试。"""
+    nodes = _json_envelope_nodes(data)
+    if not nodes:
+        return ''
+    ext = nodes[0].get('extError')
+    if isinstance(ext, dict):
+        nodes += (ext,)
+    codes = set().union(*(_codes(node) for node in nodes))
+    if '6004' not in codes:
+        return ''
+    if codes & {'402', '14018'}:
+        return '14018'
+    if codes & (_REQUEST_CODES | set(REQUEST_MESSAGES) | {'11158'}):
+        return 'request_rejected'
+    # 真实 429 可能附带陈旧的认证信息，不据此作废凭证，也不缩小至模型限流。
+    if (codes - {'', '0', '200', '400', '429', 'rate_limit_exceeded', '6004'}
+            or any(n.get('externalRevocation') is True for n in nodes)):
+        return '429'
+    return ''
+
+
+def retry_disabled(data: object) -> bool:
+    """只接受错误信封中明确的布尔拒绝，不读取元数据或模型输出。"""
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except (ValueError, RecursionError):
+            return False
+    if not isinstance(data, dict):
+        return False
+    # HTTP 本身已拒绝时，即使 JSON 回传 code=0，仍须遵守顶层禁止重试策略。
+    return any(isinstance(policy := node.get('retry_policy'), dict) and policy.get('retry') is False
+               for node in _json_envelope_nodes(data) or (data,))
+
+
 def clock_wait(text: str | None, now: float | None = None) -> int | None:
-    """6004 文案带 UTC±N 时按该时区换算，缺省按本地时钟。"""
-    match = _RESET_CLOCK.search(text or '')
+    """6004 文案按明确时区换算，缺省按上游固定 UTC+8。"""
+    now = time.time() if now is None else now
+    raw = (text or '').lstrip()
+    if raw.startswith('{'):
+        return _envelope_wait(_json_envelope_nodes(raw), now)
+    return _text_wait(raw, now)
+
+
+def _envelope_wait(nodes: tuple[dict, ...], now: float) -> int | None:
+    if wait := _node_reset_wait(nodes, now):
+        return wait
+    for node in nodes:
+        for key in ('msg', 'message'):
+            value = node.get(key)
+            if isinstance(value, str) and (wait := _text_wait(value.lstrip(), now)):
+                return wait
+    return None
+
+
+def _text_wait(text: str, now: float) -> int | None:
+    if text.startswith(('{', '[', '<', '"')):
+        return None
+    match = _RESET_CLOCK.search(text)
     if not match:
         return None
+    # 畸形时区不可被部分匹配为 UTC 或无时区，例如 UTC--8、UTC+8:-30。
+    tail = text[match.end():]
+    if re.match(r'[A-Za-z0-9_:+-]|\s*(?:[+-]|[(（]?\s*(?:UTC|GMT))', tail, re.I):
+        return None
     try:
-        zone, sign, hours, minutes = match.groups()[6:]
-        tz = dt.timezone.utc if zone else None
-        if sign:
-            if int(minutes or 0) >= 60:
+        groups = match.groups()[6:]
+        sign = groups[0] or groups[3] or groups[6]
+        hours = groups[1] or groups[4] or groups[7]
+        minutes = groups[2] or groups[5] or groups[8]
+        tz = dt.timezone(dt.timedelta(hours=8))
+        if sign and hours is not None:
+            hour_n = int(hours)
+            if int(minutes or 0) >= 60 or hour_n > 14 or (hour_n == 14 and int(minutes or 0) > 0):
                 return None
-            offset = dt.timedelta(hours=int(hours), minutes=int(minutes or 0))
+            offset = dt.timedelta(hours=hour_n, minutes=int(minutes or 0))
             tz = dt.timezone(-offset if sign == '-' else offset)
+        else:
+            matched = match.group(0).rstrip(' )）').upper()
+            if matched.endswith(('Z', 'UTC', 'GMT')):
+                tz = dt.timezone.utc
         when = dt.datetime(*(int(v) for v in match.groups()[:6]), tzinfo=tz)
-        wait = math.ceil(when.timestamp() - (time.time() if now is None else now))
+        wait = math.ceil(when.timestamp() - now)
     except (TypeError, ValueError, OverflowError, OSError):
         return None
     return min(wait, _DAY) if wait > 0 else None
@@ -588,20 +714,12 @@ def retry_seconds(headers, text: str = '', *, now: float | None = None) -> int |
             # #617 旧网关把整个业务错误序列化到 error.message。只取其等待字段，
             # 不从元数据或任意文本里的时钟猜测模型恢复时间。
             return _structured_wait(data, data.get('error'), source)
-        error = data.get('error')
-        sources = [data, data.get('retry_policy'), data.get('data'), error]
-        if isinstance(error, dict):
-            sources.append(error.get('retry_policy'))
-        for obj in sources:
-            if isinstance(obj, dict):
-                wait = _positive(obj.get('retry_after'))
-                if 0 < wait <= _DAY:
-                    return wait
-        # 上游可能对中文重置文案做 JSON Unicode 转义，先解码再匹配。
-        for obj in sources:
-            if isinstance(obj, dict):
-                for name in ('msg', 'message'):
-                    value = obj.get(name)
-                    if isinstance(value, str) and (wait := clock_wait(value, now)):
+        nodes = _json_envelope_nodes(data)
+        for node in nodes:
+            for obj in (node, node.get('retry_policy')):
+                if isinstance(obj, dict):
+                    wait = _positive(obj.get('retry_after'))
+                    if 0 < wait <= _DAY:
                         return wait
-    return clock_wait(text, now)
+        return _envelope_wait(nodes, now)
+    return _text_wait(text.lstrip(), now)

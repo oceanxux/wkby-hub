@@ -67,10 +67,25 @@ class PeakWindowTest(unittest.TestCase):
         # 假期结束后的工作日恢复高峰
         self.assertTrue(pricing.is_peak(PEAK_WEEKDAY))
 
-    def test_holiday_table_covers_2026_and_flags_2027(self) -> None:
-        missing = pricing.missing_holiday_years(PEAK_WEEKDAY)
-        self.assertIn(2027, missing)
-        self.assertNotIn(2026, missing)
+    def test_holiday_table_covers_current_and_next_year(self) -> None:
+        self.assertEqual(pricing.missing_holiday_years(PEAK_WEEKDAY), [])
+        self.assertNotIn(2027, pricing.missing_holiday_years(ts_of(2027, 1, 1)))
+        # 缺下一年的提示单独在固定价目上验证，新增日历时无需改动。
+        from unittest.mock import patch
+        with patch.object(pricing, 'version_for', return_value={'holidays': {'2026': ['2026-01-01']}}):
+            self.assertEqual(pricing.missing_holiday_years(PEAK_WEEKDAY), [2027])
+
+    def test_2027_published_holiday_ranges_and_peak_boundaries(self) -> None:
+        # 国办发明电〔2026〕10号。按北京时间核对全年，调休上班的周末仍不在周一至周五内。
+        spans = ((1, 1, 3), (2, 5, 13), (4, 3, 5), (5, 1, 5),
+                 (6, 9, 9), (9, 15, 15), (10, 1, 7))
+        holidays = {(month, d) for month, first, last in spans for d in range(first, last + 1)}
+        for offset in range(365):
+            day = datetime(2027, 1, 1, 10, tzinfo=CST) + timedelta(days=offset)
+            peak = day.weekday() < 5 and (day.month, day.day) not in holidays
+            self.assertEqual(pricing.is_peak(day.timestamp()), peak, day.isoformat())
+        for day, expected in ((1, 1.0), (4, 2.0)):
+            self.assertEqual(pricing.cost_of('deepseek-flash', 1_000_000, 0, ts=ts_of(2027, 1, day, 10)), expected)
 
 
 class UnitPriceTest(unittest.TestCase):

@@ -89,3 +89,23 @@ def redact_log_text(value: object, limit: int = 500) -> str:
 def redact_log_error(value: object) -> str | None:
     """请求日志保留 SQL NULL 与空串的区别。"""
     return None if value is None else redact_log_text(value)
+
+
+_TRANSPORT_LABELS = frozenset(('direct', 'global', 'internal', 'pool'))
+
+
+def safe_egress_label(value: object, *, admin: bool) -> str | None:
+    """只输出已知类别和不含地址的线路短名。读历史行时也执行相同检查。"""
+    if not isinstance(value, str) or not value:
+        return None
+    if value in _TRANSPORT_LABELS:
+        return value
+    if value.startswith('route:'):
+        if value[6:] not in _TRANSPORT_LABELS:
+            return None
+    elif (not re.fullmatch(r'[A-Za-z0-9._-]{1,32}', value)
+          or value in ('.', '..', '__pool__', '__direct__')
+          or re.fullmatch(r'[0-9]{1,3}(?:\.[0-9]{1,3}){3}', value)
+          or has_credentials(value)):
+        return None
+    return value if admin else 'pool'

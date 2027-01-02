@@ -30,6 +30,8 @@ import {
   availabilityGroup,
   availabilityGroupLabelKey,
   availabilityOf,
+  availabilityLabelKey,
+  availabilityTitleKey,
   canCheckin,
   creditMatchesAccount,
   degradedCount,
@@ -67,6 +69,18 @@ const status = (poolUids, extra = {}) => ({
   accounts: poolUids.map((uid) => ({uid, healthy: true})),
   ...extra,
 });
+
+{
+  const [held] = mergePoolStatus([acct('a.json', 'u1')], {
+    connected: true, accounts: [{uid: 'u1', cooling: true, cache_guard_paused: true}],
+  });
+  check('低缓存暂停可在状态心跳中辨别并指向专用解除入口',
+    [availabilityLabelKey(availabilityOf(held), held), availabilityTitleKey(availabilityOf(held), held)],
+    ['cacheGuard.paused', 'cacheGuard.recovery']);
+  check('人工停用优先于缓存保护', availabilityOf({...held, manual_disabled: true}), 'manualDisabled');
+  const [released] = mergePoolStatus([held], status(['u1']));
+  check('网关已清除保护时不显示旧暂停', [released.cache_guard_paused, availabilityOf(released)], [false, 'online']);
+}
 
 /** 造一个上游分组条目（/api/upstreams 的一项） */
 const group = (id, name, authDir) => ({

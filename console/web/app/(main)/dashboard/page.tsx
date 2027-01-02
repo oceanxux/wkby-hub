@@ -204,6 +204,7 @@ async function loadGroupCredits() {
   const meta: Record<string, CreditsMeta> = {};
   let failedGroups = 0;
   let failedAccounts = 0;
+  let incomeRecorded = false;
   for (const [i, result] of settled.entries()) {
     if (result.status === 'rejected') {
       if (++failedGroups === targets.length) throw result.reason;
@@ -217,12 +218,13 @@ async function loadGroupCredits() {
       credits[key] = amount;
     }
     for (const [uid, detail] of Object.entries(result.value.meta ?? {})) {
+      if (detail?.income_recorded) incomeRecorded = true;
       if (Object.hasOwn(balances, uid) || detail?.auth_status === 'account_restricted') {
         meta[groupCreditKey(gid, uid)] = detail;
       }
     }
   }
-  return {credits, meta, partialFailure: failedGroups > 0 || failedAccounts > 0};
+  return {credits, meta, incomeRecorded, partialFailure: failedGroups > 0 || failedAccounts > 0};
 }
 
 export default function DashboardPage() {
@@ -286,6 +288,12 @@ export default function DashboardPage() {
   const flowState = useAsyncAll({
     flow: () => statsApi.creditsFlow(Number(flowDays) || 7, realm),
   }, [realm, flowDays]);
+  // 统计可能在查分入账之前返回。每批有新增收入时只重读本地收支，无需等待下次心跳。
+  const {reload: reloadFlow} = flowState;
+  useEffect(() => {
+    if (creditsState.values.credits?.incomeRecorded) void reloadFlow();
+  }, [creditsState.values.credits, reloadFlow]);
+
   /**
    * 只认**形状完整**的响应：网关错误体 / 空对象这类残缺数据会让 `total` 变
    * undefined，直接读 `flow.total.income` 会把整个仪表盘打崩（真机渲染复现过：

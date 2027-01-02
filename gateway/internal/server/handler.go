@@ -959,6 +959,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	var guard creditChecks
 	modelBlocksCleared := false
+	badImageRetries := 0
+	const badImageRetryMax = 4
+	const badImageRetryWait = 200 * time.Millisecond
 	for i := 0; i < h.cfg.MaxRotate; i++ {
 		// 选号：粘性号优先（PickByUIDForModel 已校验该模型可用性 + 在途未满），否则普通轮换。
 		var acct *auth.Auth
@@ -1088,6 +1091,40 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		origin := captureIdentity(acct)
 		rc, status, respBody, terr := dispatch(ctx, acct, body, clientIP, chatMeta)
+		// 坏图块自动剥离（unsupported_image_format）：上游 400 并在错误体给出
+		// messages[i].content[j] 时，剔除该坏图块后同号重试（不罚号、不换号、不占轮转槽位）。
+		for badImageRetries < badImageRetryMax {
+			effStatus := status
+			var badUerr *upstream.Error
+			if errors.As(terr, &badUerr) && badUerr.Status > 0 {
+				effStatus = badUerr.Status
+			}
+			if effStatus != http.StatusBadRequest || !upstream.IsBadImageFormat(string(respBody)) {
+				break
+			}
+			fixed, ok := upstream.StripBadImagePart(body, string(respBody))
+			if !ok {
+				break
+			}
+			if rc != nil {
+				rc.Close()
+				rc = nil
+			}
+			badImageRetries++
+			body = fixed
+			log.Printf("WARN: [server] chat acct=%s model=%s: upstream bad image (unsupported_image_format), strip #%d and resend same account",
+				logfmt.Label(acct.UID, acct.Nickname), bareModel, badImageRetries)
+			t := time.NewTimer(badImageRetryWait)
+			select {
+			case <-r.Context().Done():
+				t.Stop()
+				fail(acct.UID)
+				st.status = http.StatusRequestTimeout
+				return
+			case <-t.C:
+			}
+			rc, status, respBody, terr = dispatch(ctx, acct, body, clientIP, chatMeta)
+		}
 		// 分类信封一次成型：upstream 已在错误路径返回 *upstream.Error（Kind +
 		// Retry-After 头解析，见 ChatStreamContext 注释）。传输层错误（非 *Error）走
 		// 抖动换号分支；防御分支（terr 为 nil 但 status>=400，如 ErrNone 兜底）回落

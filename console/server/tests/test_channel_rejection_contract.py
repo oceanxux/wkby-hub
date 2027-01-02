@@ -138,6 +138,31 @@ class RejectionContractTest(unittest.TestCase):
                         self.assertEqual(error['message'], upstreamerrors.CHANNEL_MESSAGE)
                         self.assertEqual(json.loads(row['error'])['error']['code'], error['code'])
 
+    def test_responses_protocol_does_not_identify_the_client_or_cause_of_a_400(self):
+        _, upstream_row = self.request('/v1/responses', httpx.Response(400, json=CHANNEL), 400)
+        self.calls.clear()
+        local = self.api.post('/v1/responses', json={
+            'model': 'cn:glm-5.2', 'input': 'hi', 'tool_choice': {'type': 'function'},
+        }, headers={'Authorization': 'Bearer ' + self.key, 'User-Agent': 'codex-test'})
+        self.assertEqual((local.status_code, local.json()['error']['code']), (400, 'invalid_tool_choice'))
+        self.assertEqual(self.calls, [])
+
+        db.add_request_log(ts=upstream_row['ts'], status=400, protocol='private-unknown')
+        with patch.dict(self.api.app.dependency_overrides, {
+            security.current_user: lambda: {'username': 'viewer', 'role': 'readonly'},
+        }):
+            response = self.api.get('/api/logs')
+        self.assertEqual(response.status_code, 200)
+        unknown, invalid, rejected = response.json()['items']
+        self.assertIsNone(unknown['protocol'])
+        self.assertNotIn('private-', response.text)
+        for item in (invalid, rejected):
+            self.assertEqual((item['realm'], item['protocol'], item['status']), ('cn', 'responses', 400))
+        self.assertEqual(invalid['channel'], 'codex')
+        self.assertNotIn('channel_check_rejected', invalid['error'])
+        self.assertNotEqual(rejected['channel'], 'codex')
+        self.assertEqual(json.loads(rejected['error'])['error']['code'], 'channel_check_rejected')
+
     def test_shared_code_distinguishes_explicit_content_and_generic_refusals(self):
         for obj in (
             {'code': 11128}, {'code': '11-128', 'msg': 'unrelated'},

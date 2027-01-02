@@ -148,6 +148,11 @@ def _uploaded_account(raw: object, filename: str) -> dict:
     # **不写**，由 write_auth_file 沿用旧文件的值（覆盖导入不该静默清掉它）。
     if 'skip_tasks' in raw:
         result['skip_tasks'] = raw.get('skip_tasks') is True
+    priority_key = wb2api._priority_key(raw, writing=True)
+    if priority_key in raw:
+        result['priority'] = wb2api._validate_priority(raw[priority_key])
+    if isinstance(raw.get('weight'), (int, float)) and not isinstance(raw.get('weight'), bool):
+        result['weight'] = raw.get('weight')
     if 'credit_reserve' in raw:
         result['credit_reserve'] = validate_credit_reserve(raw['credit_reserve'])
     return result
@@ -732,7 +737,7 @@ def _pool_signature(status: dict) -> tuple | None:
             item.get('enterprise_id'), item._source if isinstance(item, wb2api.LocalPoolAccount) else None,
             item.get('refresh_succeeded_at'), item.get('realm_unavailable'), item.get('credits'),
             item.get('checkin_at'), item.get('checkin_scope'),
-            item.get('credit_reserve'), item.get('disabled'), item.get('disabled_reason'),
+            item.get('priority'), item.get('credit_reserve'), item.get('disabled'), item.get('disabled_reason'),
             item.get('manual_disabled'), item.get('manual_reason'), item.get('cooling'),
             item.get('cool_reason', item.get('reason')), risk.get('paused'), risk.get('needs_review'),
             risk.get('until'), model_limits, never_succeeded,
@@ -861,33 +866,145 @@ async def account_set_proxy(
     return {'ok': True, **result, 'reload_triggered': scheduled}
 
 
+def _routing_group_id(raw: object) -> int | None:
+    """只允许明确的非负分组 ID，防止布尔值、小数被 int() 转到别的组。"""
+    if raw is None:
+        return None
+    if isinstance(raw, str) and re.fullmatch(r'[0-9]{1,19}', raw):
+        raw = int(raw)
+    if type(raw) is not int or not 0 <= raw < (1 << 63):
+        raise HTTPException(status_code=400, detail='upstream_id 不合法')
+    return raw or None
+
+
+async def _routing_body(request: Request | None, body: dict, *, single: bool = False) -> dict:
+    """复核原始 JSON。单号只接受查询参数，批量只接受顶层字段，网关策略不分组。"""
+    if request is not None:
+        query = request.query_params
+        if query:
+            if not single or set(query) != {'upstream_id'} or len(query.getlist('upstream_id')) != 1:
+                raise HTTPException(status_code=400, detail='账号路由请求的查询参数不正确')
+            _routing_group_id(query['upstream_id'])
+        try:
+            body = json.loads(await request.body(), object_pairs_hook=wb2api._config_object)
+        except (ValueError, RecursionError) as exc:
+            raise HTTPException(status_code=400, detail='请求内容必须是 JSON 对象') from exc
+    if not isinstance(body, dict) or isinstance(body, wb2api._DuplicateKeys):
+        raise HTTPException(status_code=400, detail='请求内容必须是没有重复字段的 JSON 对象')
+    if single and 'upstream_id' in body:
+        raise HTTPException(status_code=400, detail='请通过查询参数指定 upstream_id')
+    return body
+
+
 @router.put('/accounts/{filename}/weight')
 async def account_set_weight(
     filename: str, body: dict = Body(...),
     upstream_id: int | None = Query(None),
     user: dict = Depends(security.require_admin),
+    request: Request = None,
 ) -> dict:
-    """设置 / 清除账号手写权重（issue #187）。
-
-    权重是**乘数**不是优先级：上游本来就按「余额 + 快过期占比 + 闲置时长」加权
-    随机选号（见 pool.weightOf），这里把结果再乘该值 —— 2 表示同等条件下被抽中的
-    机会约为默认的两倍。它不改变可用性（冷却 / 禁用 / 在途占满照旧拦截），也不会
-    让低权重的号彻底饿死（固定优先会让闲置号的积分白过期，这正是 #187 另一半
-    诉求要避免的）。
-
-    `weight` 传 0 = 恢复默认（等价 1.0，并从文件里删掉该键）。
-
-    为什么改完要重载上游：权重在上游是**加载时**解析进内存的（auth.Parse），
-    磁盘改完不重载不生效 —— 与「出口线路」同一套机制。
-    """
+    """设置账号手写权重（乘数），显式 0 清除。支持热加载的网关可传 reload=false。"""
+    body = await _routing_body(request, body, single=True)
     group = _group(upstream_id)
     with _account_file_operation():
-        result = wb2api.set_account_weight(filename, body.get('weight', 0),
-                                           _require_dir(group))
-    security.audit(user, 'update_account_weight', filename, f"weight={result['weight']}")
-    _invalidate_account_cache(group)
-    scheduled = reload.request_restart(_reload_target(group))
+        expected = wb2api.expected_account(body)
+        if body.keys() - {'weight', 'reload', *expected}:
+            raise ValueError('账号权重请求包含未知字段')
+        if 'reload' in body and not isinstance(body['reload'], bool):
+            raise ValueError('reload 必须是布尔值')
+        result = await asyncio.to_thread(wb2api.set_account_weight, filename, body.get('weight'),
+                                         _require_dir(group), **expected)
+    scheduled = False
+    if result['changed']:
+        _invalidate_account_cache(group)
+        security.audit(user, 'update_account_weight', filename,
+                       f"upstream_id={group.get('id') or 0} weight={result['weight']}")
+        # 新版网关会热加载整份账号文件，编排时逐个改权重无需重复重启。
+        if body.get('reload', True):
+            scheduled = reload.request_restart(_reload_target(group))
     return {'ok': True, **result, 'reload_triggered': scheduled}
+
+
+@router.put('/accounts/{filename}/priority')
+async def account_set_priority(
+    filename: str, body: dict = Body(...),
+    upstream_id: int | None = Query(None),
+    user: dict = Depends(security.require_admin),
+    request: Request = None,
+) -> dict:
+    """更新指定分组的账号优先级。仅显式 0 清除，网关自动热加载。"""
+    body = await _routing_body(request, body, single=True)
+    group = _group(upstream_id)
+    with _account_file_operation():
+        expected = wb2api.expected_account(body)
+        if body.keys() - {'priority', *expected}:
+            raise ValueError('账号优先级请求包含未知字段')
+        result = await asyncio.to_thread(wb2api.set_account_priority, filename, body.get('priority'),
+                                         _require_dir(group), **expected)
+    if result['changed']:
+        _invalidate_account_cache(group)
+        security.audit(user, 'update_account_priority', filename,
+                       f"upstream_id={group.get('id') or 0} priority={result['priority']}")
+    return {'ok': True, **result, 'reload_triggered': False}
+
+
+@router.put('/accounts/priorities')
+async def accounts_save_priorities(
+    body: dict = Body(...),
+    user: dict = Depends(security.require_admin),
+    request: Request = None,
+) -> dict:
+    """批量保存账号优先级。逐条回报失败，未变化的条目不计入写入数。"""
+    body = await _routing_body(request, body)
+    if body.keys() - {'items', 'upstream_id'}:
+        raise HTTPException(status_code=400, detail='批量优先级请求包含未知字段')
+    group = _group(_routing_group_id(body.get('upstream_id')))
+    with _account_file_operation():
+        results = await asyncio.to_thread(wb2api.save_account_priorities, body.get('items'),
+                                          _require_dir(group))
+    changed = sum(r.get('changed') is True for r in results)
+    if changed:
+        _invalidate_account_cache(group)
+        security.audit(user, 'save_account_priorities', '',
+                       f"upstream_id={group.get('id') or 0} 已修改 {changed}/{len(results)} 个账号")
+    return {'ok': all(r['ok'] for r in results), 'results': results,
+            'saved': changed, 'reload_triggered': False}
+
+
+@router.get('/accounts/routing')
+def get_account_routing(user: dict = Depends(security.current_user), request: Request = None) -> dict:
+    """账号路由策略由默认网关和面板管理的同址分组共享。"""
+    if request is not None and 'upstream_id' in request.query_params:
+        raise HTTPException(status_code=400, detail='账号路由策略不能按分组读取')
+    try:
+        return config.account_routing_config(include_status=True)
+    except config.AccountRoutingError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.put('/accounts/routing')
+async def save_account_routing(body: dict = Body(...),
+                               user: dict = Depends(security.require_session_admin),
+                               request: Request = None) -> dict:
+    """仅管理员会话可写。保存回执标明是否镜像至默认网关及重载情况。"""
+    body = await _routing_body(request, body)
+    try:
+        saved = await asyncio.to_thread(config.save_account_routing_config, body, include_status=True)
+    except config.AccountRoutingError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    changed = saved.pop('_file_changed')
+    security.audit(user, 'update_account_routing', '', json.dumps(saved, ensure_ascii=False))
+    # 单文件挂载可能需要重启。缺文件、未改动时不触发网关操作。
+    reload_status = {'reload_scheduled': False}
+    if changed:
+        try:
+            reload_status = await reload.proxy_routes_changed()
+        except Exception as exc:
+            logger.warning('账号路由已保存，重载状态无法确认（%s）', type(exc).__name__)
+            reload_status['reload_hint'] = 'unknown'
+    return {**saved, **reload_status}
 
 
 @router.put('/accounts/{filename}/credit-reserve')
@@ -1277,6 +1394,21 @@ async def list_accounts(upstream_id: int | None = Query(None),
         'auth_dir': str(base_dir or ''),
         'manageable': base_dir is not None,
     }
+    # 出口容量提示（单出口多账号风险）：随账号列表返回并在日志中去重告警，保证
+    # 真实使用路径（打开账号页）也能看到，而不是只在启动日志里打一次。
+    try:
+        from ..services import egress
+        enabled_routes = sum(1 for on in config.proxy_route_enabled().values() if on)
+        bound_counts: dict[str, int] = {}
+        for a in accounts:
+            name = str(a.get('proxy') or '').strip()
+            if name and name != config.DIRECT_ROUTE:
+                bound_counts[name] = bound_counts.get(name, 0) + 1
+        capacity = egress.capacity_report(len(accounts), enabled_routes, bound_counts)
+        egress.warn_capacity(capacity)
+        payload['egress_capacity'] = capacity
+    except Exception:            # noqa: BLE001 —— 提示是旁路，失败不影响账号列表
+        pass
     if signature is not None and _current_pool_status(accounts, status):
         accountcache.put(cache_key, payload, read=read, signature=signature)
     return _with_credit_metadata(payload, base_dir)
@@ -2687,15 +2819,31 @@ def _credit_risk_pause(account: dict) -> bool:
         return True
 
 
-def _skip_auto_credits(account: dict) -> bool:
-    """只读余额允许有效的临时手动冷却。一般停用、额度排队和认证风险仍须跳过。"""
+def _skip_auto_credits(account: dict, *, after_checkin: bool = False) -> bool:
+    """仅临时冷却和已核实的签到补账可例外查分，认证和系统禁用始终优先。"""
     return bool(
         account.get('disabled_by_panel') or account.get('disabled')
-        or (account.get('manual_disabled') and not wb2api.manual_cooling_active(account))
+        or (account.get('manual_disabled') and not after_checkin and not wb2api.manual_cooling_active(account))
         or account.get('is_expired') or account.get('needs_relogin') or account.get('invalid_reason')
         or account.get('auth_status') in ('token_expired', 'token_revoked', 'session_dead',
                                           'auth_rejected', 'account_restricted')
     )
+
+
+def _pending_manual_checkins(accounts: list[dict], directory: Path) -> dict[str, int]:
+    """#643 网关手动停用只摘流量。仅在本组、本次登录的签到后补查一次真实账单。"""
+    # merge_pool_status 已核对网关回执的完整性、版本、企业和登录代次。
+    # 无回执的旧网关、排队和手动冷却继续沿用原策略，不用调度余额推测收入。
+    today, now = _today_start(), int(time.time())
+    receipts = [
+        a for a in accounts
+        if a.get('in_pool') and a.get('manual_disabled') and a.get('checkin_supported') and not a.get('skip_tasks')
+        and type(a.get('checkin_at')) is int and today <= a['checkin_at'] <= now
+        and a.get('refresh_succeeded_at', 0) <= a['checkin_at']
+        and not a.get('manual_reason', '').startswith((creditqueue._PREFIX, wb2api._MANUAL_COOLING_PREFIX))
+        and not _skip_auto_credits(a, after_checkin=True) and not _credit_risk_pause(a)
+    ]
+    return creditsvc.pending_checkin_balances(receipts, directory)
 
 
 def _credit_sources(accounts: list[dict]) -> list[dict]:
@@ -2771,14 +2919,24 @@ async def refresh_all_credits(
     if group and not force and not group.get('enabled', True):
         accounts = []
     accounts = [a for a in accounts if not a.get('realm_unavailable') and routable_realm(a) is not None]
+    stopped = set()
     if accounts and group:
         status = (grouppool.group_pool_status(group) if upstreamsvc.uses_local_group_pool(group)
                   else await accountrisk.batch_status(group))
+        if not force:
+            stopped = {str(p.get('uid')) for p in status.get('accounts') or []
+                       if isinstance(p, dict) and p.get('manual_disabled')}
         wb2api.merge_pool_status(accounts, status, base_dir, session_dead=creditsvc.session_dead_uids(base_dir))
     accounts = _credit_sources([a for a in accounts if not a.get('realm_unavailable')])
+    checkins = {} if force else _pending_manual_checkins(accounts, base_dir)
     skipped = count - len(accounts)
     sem = asyncio.Semaphore(config.CREDITS_CONCURRENCY)
     credit_meta: dict[str, dict] = {}
+
+    def skip_credits(acc: dict) -> bool:
+        # 热加载中的旧登录不会合并停用位和回执，不能由此退回普通账号的自动查分。
+        return ((not acc.get('in_pool') and acc['uid'] in stopped)
+                or _skip_auto_credits(acc, after_checkin=acc['uid'] in checkins))
 
     async def one(
         acc: dict,
@@ -2796,7 +2954,16 @@ async def refresh_all_credits(
             auth['_risk_cached'] = True
             if not force:
                 auth['_auto_credits'] = True
-                auth['_skip_credits'] = _skip_auto_credits(acc)
+                done = checkins.get(acc['uid'])
+                if done:
+                    refreshed = wb2api.account_expiry(raw.get('refresh_succeeded_at'))
+                    if (not revision or revision != acc.get('account_revision') or raw.get('skip_tasks') is True
+                            or auth['enterprise_id'] or refreshed != acc.get('refresh_succeeded_at')):
+                        return acc['uid'], False, None, '账号信息已变更，请刷新列表', False, None, [], ''
+                    # 签到前的 60 秒缓存不能替代新查账。仍遵守自动退避、服务端等待和并发合并。
+                    auth['_credit_after'] = done
+                    auth['_ledger_only'] = True
+                auth['_skip_credits'] = skip_credits(acc)
             if _credit_risk_pause(acc):
                 return acc['uid'], False, None, '账号已保护性暂停，请检查账号预警', False, None, [], revision
             if not force and (acc.get('disabled_by_panel') or acc.get('auth_status')):
@@ -2841,7 +3008,7 @@ async def refresh_all_credits(
                     not force and revision and revision == acc.get('account_revision')
                     and acc.get('auth_status') == 'account_restricted'):
                 meta[uid]['auth_status'] = 'account_restricted'
-            if not force and (_skip_auto_credits(acc) or _credit_risk_pause(acc)):
+            if not force and (skip_credits(acc) or _credit_risk_pause(acc)):
                 skipped += 1
                 continue
             failed.append(f'{uid[:12]}: {message}')
@@ -4493,7 +4660,9 @@ async def account_delete(filename: str, upstream_id: int | None = Query(None),
                          user: dict = Depends(security.require_session_admin)) -> dict:
     group = _group(upstream_id)
     base_dir = _require_dir(group)
-    _delete_account_file(filename, base_dir)
+    uid = _delete_account_file(filename, base_dir)
+    if uid:
+        grouppool.forget_removed_accounts(group, uid)
     _invalidate_account_cache(group)
     reload.request_restart(upstream=_reload_target(group))
     return {'success': True}
@@ -4542,6 +4711,7 @@ async def account_move(
     uid = str((moved.get('account') or {}).get('uid') or moved.get('uid') or '')
     if uid:
         creditsvc.move_session(uid, src_dir, dst_dir, _auth_dict(moved, dst_dir))
+        grouppool.forget_removed_accounts(src, uid)
     db.move_account_added(uid, src_dir, dst_dir)
     # 源分组少一个、目标分组多一个：两份列表缓存都要作废（issue #444）。
     _invalidate_account_cache(src)
@@ -4633,6 +4803,13 @@ async def _apply_account_disabled_locked(
     reason = str(body.get('reason') or '').strip() or '面板手动停用'
     reload_allowed = body.get('reload', True) is not False
 
+    with _account_file_operation():
+        expected = wb2api.expected_account(body)
+        if expected:
+            # 状态位接口按 UID 调用，改名回退还要在文件锁内重验，避免等待上游期间被换绑。
+            snapshot = wb2api.read_account_file_any(filename, base_dir)
+            uid = wb2api.check_account_identity(snapshot, **expected)[0]
+
     if upstreamsvc.uses_local_group_pool(group):
         # 同址独立目录只由本地账号池读取。共享上游的状态位属于默认组，
         # 即使 uid 相同也不能向它发 disable / enable / revive 或请求重载。
@@ -4644,7 +4821,7 @@ async def _apply_account_disabled_locked(
                     raise ValueError('账号文件缺少 uid，无法确认启用状态')
                 if grouppool.local_account_disabled(group, uid):
                     raise HTTPException(status_code=409, detail='该账号仍被系统禁用，无法启用')
-            result = wb2api.set_account_disabled(filename, disabled, base_dir)
+            result = wb2api.set_account_disabled(filename, disabled, base_dir, **expected)
         _invalidate_account_cache(group)
         return {
             **result, 'ok': True, 'via': 'rename', 'bit_code': 'skipped', 'reload_triggered': False,
@@ -4655,11 +4832,11 @@ async def _apply_account_disabled_locked(
     # uid 用于调上游的状态位接口。用 any 版本读：用户手里的文件名可能与磁盘
     # 形态不一致（刚停用/刚启用时界面仍持旧名），只按一个名字读会解析不出 uid，
     # 于是状态位那条路被静默跳过——「点了启用但没恢复」正是这么来的。
-    uid = ''
-    try:
-        uid = str((wb2api.read_account_file_any(filename, base_dir).get('account') or {}).get('uid') or '')
-    except Exception:  # noqa: BLE001
-        uid = ''
+    if not expected:
+        try:
+            uid = str((wb2api.read_account_file_any(filename, base_dir).get('account') or {}).get('uid') or '')
+        except Exception:  # noqa: BLE001
+            uid = ''
 
     reloaded = False
     bit_msg = ''
@@ -4684,7 +4861,7 @@ async def _apply_account_disabled_locked(
                     'message': f'已停用该账号（{bit_msg}）',
                 }
         with _account_file_operation():
-            result = wb2api.set_account_disabled(filename, True, base_dir)
+            result = wb2api.set_account_disabled(filename, True, base_dir, **expected)
         # 改名属文件动作（`disabled_by_panel` 会出现在列表里），直接失效缓存。
         _invalidate_account_cache(group)
         if result['changed'] and reload_allowed:
@@ -4694,7 +4871,7 @@ async def _apply_account_disabled_locked(
         # 两种机制理论上不会同时命中同一个账号，但手工改过文件、或跨版本
         # 升级后就可能出现叠加态，一起清掉才能保证「点了启用就真的启用」。
         with _account_file_operation():
-            result = wb2api.set_account_disabled(filename, False, base_dir)
+            result = wb2api.set_account_disabled(filename, False, base_dir, **expected)
         renamed_back = bool(result['changed'])
         # 改名回退路径改了 `disabled_by_panel`；状态位路径改了 `manual_disabled`。
         # 两条都让列表缓存作废，后面所有返回分支共用这一处（issue #444）。
@@ -4797,6 +4974,7 @@ async def account_set_disabled(
     body: dict = Body(...),
     upstream_id: int | None = Query(None),
     user: dict = Depends(security.require_admin),
+    request: Request = None,
 ) -> dict:
     """临时停用 / 启用一个账号（issue #21、#45）。
 
@@ -4818,6 +4996,7 @@ async def account_set_disabled(
     不重载就不生效；新上游有 5 秒热加载，重载只是为了不等那 5 秒）。
     状态位路径不需要重载——它走的是上游自己的接口。要批量操作时可先传 false。
     """
+    body = await _routing_body(request, body, single=True)
     if not isinstance(body.get('disabled'), bool):
         raise HTTPException(status_code=400, detail='disabled 必须是布尔值')
     group = _group(upstream_id)
@@ -4955,6 +5134,7 @@ async def accounts_batch_delete(
         results.append({'file': filename, 'uid': uid, 'ok': True, 'message': '已删除'})
     reload_triggered = False
     if removed_any:
+        grouppool.forget_removed_accounts(group, *(row['uid'] for row in results if row['ok']))
         _invalidate_account_cache(group)
         reload_triggered = reload.request_restart(upstream=_reload_target(group))
     succeeded = sum(1 for r in results if r.get('ok') is True)

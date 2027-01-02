@@ -482,6 +482,131 @@ class CreditQueueTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.writes)
         self.assertFalse(self.queries)
 
+    def test_balance_deadline_includes_configured_network_and_rate_windows(self):
+        self.patch(config, 'TENCENT_TIMEOUT', 50)
+        self.data['proxy_routing'] = {'exit_rate_per_min': 0}
+        normal = queue._balance_timeout()
+        self.assertGreater(normal, 50)
+        self.data['proxy_routing']['exit_rate_per_min'] = 1
+        self.assertEqual(queue._balance_timeout(), normal + 60)
+
+    async def test_completed_round_releases_before_retry_without_unlocking_new_task(self):
+        self.default['enabled'] = False
+        first = queue.start_round()
+        await asyncio.sleep(0)  # 空轮同步结束，完成回调还在队列里。
+        self.assertTrue(first.done())
+        self.assertFalse(queue.status()['running'])
+        self.default['enabled'] = True
+        reading, release = asyncio.Event(), asyncio.Event()
+
+        async def read(**kwargs):
+            reading.set()
+            await release.wait()
+            return self.get_status(**kwargs)
+
+        wb2api.get_status.side_effect = read
+        second = queue.start_round()
+        await asyncio.wait_for(reading.wait(), 3)
+        with self.assertRaises(queue.QueueConflict):
+            queue.start_round()
+        release.set()
+        await second
+        self.assertFalse(queue.status()['running'])
+
+    async def test_progress_is_ephemeral_group_local_and_contains_only_counts_and_stage(self):
+        self.account('a', RuntimeError('private-error'))
+        self.account('b', 5)
+        self.account('c', 400)
+        self.account('d', 120, group=self.group(7))
+        seen = []
+
+        def observe(call):
+            def wrapped(*args, **kwargs):
+                seen.append(queue.status()['progress'])
+                return call(*args, **kwargs)
+            return wrapped
+
+        wb2api.get_status.side_effect = observe(self.get_status)
+        credits.get_credits.side_effect = observe(self.credits)
+        wb2api.set_manual_disabled.side_effect = observe(self.write)
+        await self.run_once()
+        expected = [(0, 'status', 0, 0), (0, 'balance', 0, 0), (0, 'balance', 1, 1),
+                    (0, 'balance', 2, 1), (0, 'status', 3, 1), (0, 'write', 3, 1),
+                    (0, 'status', 3, 1), (7, 'status', 0, 0), (7, 'balance', 0, 0)]
+        self.assertEqual(seen, [dict(group_id=g, stage=s, checked=c, unknown=u) for g, s, c, u in expected])
+        self.assertNotIn('progress', queue.status())
+        self.assertNotIn('progress', json.dumps(self.data))
+
+    async def test_status_and_write_have_total_deadlines_and_preserve_unconfirmed_intent(self):
+        self.account('a', 1)
+        self.account('b', 400)
+        self.patch(queue, '_UPSTREAM_TIMEOUT', 0.1)
+
+        async def stuck(*args, **kwargs):
+            await asyncio.Event().wait()
+
+        wb2api.get_status.side_effect = stuck
+        result = await asyncio.wait_for(self.run_once(), 3)
+        self.assertEqual(result['last_round']['reason'], 'offline')
+        self.assertFalse(self.queries)
+        wb2api.get_status.side_effect = self.get_status
+        wb2api.set_manual_disabled.side_effect = stuck
+        result = await asyncio.wait_for(self.run_once(), 3)
+        self.assertEqual((result['pending'], result['last_round']['failed']), (1, 1))
+        self.assertEqual(result['last_round']['active'], 2)
+        async with asyncio.timeout(3), queue.manual_change(self.default):
+            queue.note_manual_change(self.default, 'a', True)
+        self.assertEqual(queue.status()['groups'][0]['pending'], 0)
+
+    async def test_manual_change_interrupts_only_its_own_pacing_and_keeps_write_priority(self):
+        self.account('a', 5)
+        self.account('b', 400)
+        self.patch(queue.taskpacing, 'delay_bounds', lambda: (600, 600))
+        queried = asyncio.Event()
+
+        def observed(*args, **kwargs):
+            queried.set()
+            return self.credits(*args, **kwargs)
+
+        credits.get_credits.side_effect = observed
+        task = queue.start_round()
+        await asyncio.wait_for(queried.wait(), 3)
+        async with queue.manual_change({'base_url': 'http://127.0.0.1:9578'}):
+            self.assertFalse(queue._active_round.interrupt.is_set())
+            self.assertEqual(queue.status()['progress'], {
+                'group_id': 0, 'stage': 'pacing', 'checked': 1, 'unknown': 0})
+        async with queue.manual_change(self.default):
+            await asyncio.wait_for(task, 3)
+            self.assertEqual(self.queries, ['a'])
+            self.assertEqual(queue.status()['groups'][0]['last_round']['reason'], 'changed')
+            # 手动操作已持锁时启动的下一轮不等慢请求，立即交还控制权。
+            self.patch(queue.taskpacing, 'delay_bounds', lambda: (0, 0))
+            result = await asyncio.wait_for(self.run_once(), 3)
+            self.assertEqual(result['last_round']['reason'], 'changed')
+        self.assertFalse(self.writes)
+        self.assertNotIn('progress', queue.status())
+
+    async def test_cancelled_write_releases_lock_and_keeps_pending_until_verified(self):
+        self.account('a', 5)
+        self.account('b', 400)
+        writing = asyncio.Event()
+
+        async def stuck(*args, **kwargs):
+            writing.set()
+            await asyncio.Event().wait()
+
+        wb2api.set_manual_disabled.side_effect = stuck
+        task = queue.start_round()
+        await asyncio.wait_for(writing.wait(), 3)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertNotIn('progress', queue.status())
+        self.assertEqual(queue.status()['groups'][0]['pending'], 1)
+        async with asyncio.timeout(3), queue.manual_change(self.default):
+            queue.note_manual_change(self.default, 'a', True)
+        self.assertEqual(queue.status()['groups'][0]['pending'], 0)
+
     async def test_started_twice_manual_interlock_and_cancellation(self):
         self.account('a', 2)
         self.account('b', 500)

@@ -8,7 +8,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from .. import db, keysvc, security
-from ..logsafe import redact_log_error
+from ..logsafe import redact_log_error, safe_egress_label
 from ..services import accountlog
 
 router = APIRouter(prefix='/api/logs', tags=['logs'])
@@ -172,6 +172,7 @@ def list_logs(
         f'ORDER BY l.id DESC LIMIT ? OFFSET ?',
         (*args, size, (page - 1) * size),
     )
+    is_admin = isinstance(user, dict) and user.get('role') == 'admin'
     items = [
         {
             'id': r['id'],
@@ -183,6 +184,8 @@ def list_logs(
             'mapped_model': r['mapped_model'],
             'status': r['status'],
             'realm': r['realm'] or 'cn',
+            # 入口协议与按 User-Agent 分类的 channel 相互独立，转发时后者可能只识别到代理。
+            'protocol': r['protocol'] if r['protocol'] in ('chat', 'responses', 'anthropic', 'image', 'video') else None,
             'prompt_tokens': r['prompt_tokens'],
             'completion_tokens': r['completion_tokens'],
             'latency_ms': r['latency_ms'],
@@ -192,6 +195,12 @@ def list_logs(
             # 与首字不同口径（不区分 role/推理/正文），所以单独给读端一列；
             # 同样是 NULL = 未采集（非流式、纯保活+[DONE] 的空流、旧记录）。
             'first_frame_ms': r['first_frame_ms'],
+            # 首字节延迟（ms）：第一个非空响应体分块到达，无法采集时留空。
+            # 与 first_frame_ms 对比用于判断慢在建连/SOCKS5 还是在流式输出。
+            'first_byte_ms': r['first_byte_ms'],
+            # 本次请求实际使用的出口标签（线路名 / direct / global / internal）。
+            # NULL = 未采集（远端上游内部路由不可见）或旧记录。
+            'egress_route': safe_egress_label(r['egress_route'], admin=is_admin),
             # 提示词缓存三段（issue #69）：NULL = 上游没给这三个字段（老上游），
             # 与「给了 0」不同 —— 界面据此显示「—」而不是 0%。
             'cache_hit_tokens': r['cache_hit_tokens'],

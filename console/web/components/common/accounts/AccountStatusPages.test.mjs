@@ -7,6 +7,7 @@ import * as runtime from 'react/jsx-runtime';
 import ts from 'typescript';
 import * as accountStatus from '../../../lib/account-status.ts';
 import * as accountList from '../../../lib/account-list.ts';
+import * as accountRouting from '../../../lib/account-routing.ts';
 import * as expiry from '../../../lib/dashboard-credits.ts';
 import * as display from '../../../lib/display-prefs.ts';
 import * as desktop from '../../../lib/desktop-switch.ts';
@@ -36,6 +37,8 @@ const sources = {
   '@/components/common/accounts/CheckinStatusButton': compile('components/common/accounts/CheckinStatusButton.tsx'),
   '@/components/common/accounts/OfficialUsageButton': compile('components/common/accounts/OfficialUsageButton.tsx'),
   '@/components/common/accounts/AccountCreditFlowDialog': compile('components/common/accounts/AccountCreditFlowDialog.tsx'),
+  './useAccountRouting': compile('components/common/accounts/useAccountRouting.ts'),
+  '@/components/common/accounts/AccountRoutingBoard': compile('components/common/accounts/AccountRoutingBoard.tsx'),
   accounts: compile('app/(main)/accounts/page.tsx'),
   dashboard: compile('app/(main)/dashboard/page.tsx'),
 };
@@ -79,13 +82,19 @@ async function mount(t, page, services) {
   const box = ({children}) => children;
   const blank = new Proxy({}, {get: () => none});
   const popover = React.createContext(null);
+  const routingDrafts = services.routingDrafts ?? new Map();
+  const renderRouting = services.routing || routingDrafts.size > 0;
+  const setRealmGuard = guard => { services.realmGuard = guard; };
+  if (services.routing) accountRouting.writeAccountRoutingMode('routing');
   const modules = {
     react: React, 'react/jsx-runtime': runtime, 'next/link': {default: box}, 'lucide-react': blank,
     '@/lib/i18n/provider': {useI18n: () => ({locale: 'en', t: tr, tp: tr}), useT: () => tr},
     '@/lib/i18n': {t: tr, intlLocale: () => 'en'},
     '@/lib/use-heartbeat': {useHeartbeat: fn => { heartbeat = fn; }},
     '@/lib/auth-context': {useAuth: () => ({isAdmin: services.isAdmin ?? true})},
-    '@/lib/realm-context': {useRealm: () => ({realm: services.realm ?? 'cn', label: 'CN'})},
+    '@/lib/realm-context': {useRealm: () => ({realm: services.realm ?? 'cn', label: 'CN', routingDrafts, setRealmGuard})},
+    '@/lib/account-routing': accountRouting,
+    '@/lib/reload-state': {RELOAD_SCHEDULED_EVENT: 'workbuddy:reload-scheduled'},
     '@/lib/account-status': accountStatus, '@/lib/account-list': accountList, '@/lib/display-prefs': display,
     '@/lib/dashboard-credits': expiry, '@/lib/desktop-switch': desktop, '@/lib/credits-flow-chart': flow,
     '@/lib/toast': {notify: services.toast ?? blank}, '@/lib/utils': {cn: (...args) => args.filter(Boolean).join(' ')},
@@ -96,13 +105,15 @@ async function mount(t, page, services) {
         officialUsage: services.officialUsage, probeModels: services.probeModels,
         creditFlow: services.creditFlow,
         refresh: services.refresh, setDisabled: services.setDisabled,
+        routingConfig: services.routingConfig, saveRoutingConfig: services.saveRoutingConfig,
+        savePriorities: services.savePriorities, setWeight: services.setWeight,
         desktopStatus: async () => ({ok: false}), adminApiStatus: async () => ({enabled: true}),
         proxies: async () => ({routes: []}),
       },
       errText: e => e.message, upstreamApi: {status: services.status},
       modelApi: {catalog: async () => ({models: [{id: 'model-A'}]})},
-      upstreamsApi: {list: async () => ({items: services.groups ?? []})},
-      statsApi: {summary: async () => ({}), daily: async () => [], creditsFlow: async () => ({})},
+      upstreamsApi: {list: async () => ({items: services.groups ?? []}), remove: services.removeGroup},
+      statsApi: {summary: async () => ({}), daily: async () => [], creditsFlow: services.creditsFlow ?? (async () => ({}))},
     },
     '@/components/common/accounts/AddAccountDialog': {
       AddAccountDialog: ({open, target, onSuccess}) => open
@@ -110,8 +121,19 @@ async function mount(t, page, services) {
     },
     '@/components/common/layout/PageHeader': {PageHeader: ({actions}) => services.showActions ? actions : null},
     '@/components/animate-ui/radix/dialog': {
-      Dialog: box, DialogContent: 'section', DialogHeader: box, DialogFooter: box, DialogTitle: box, DialogDescription: box,
+      Dialog: box, DialogContent: 'section', DialogHeader: box, DialogFooter: box, DialogTitle: box, DialogDescription: box, DialogBody: box,
     },
+    '@/components/ui/input': renderRouting ? {Input: 'input'} : blank,
+    '@/components/ui/switch': renderRouting ? {Switch: ({onCheckedChange, checked, disabled, 'aria-label': label}) =>
+      h('button', {disabled, 'aria-label': label, onClick: () => onCheckedChange(!checked)})} : blank,
+    '@/components/ui/alert-dialog': {
+      AlertDialog: ({children, open, onOpenChange}) => open
+        ? h('div', {role: 'alertdialog'}, children, h('button', {id: 'cancelGuard', onClick: () => onOpenChange(false)})) : null,
+      AlertDialogContent: box, AlertDialogHeader: box, AlertDialogFooter: box, AlertDialogDescription: box,
+      AlertDialogTitle: box, AlertDialogAction: 'button', AlertDialogCancel: none,
+    },
+    '@/components/common/layout/ConfirmDialog': renderRouting ? {ConfirmDialog: ({trigger, onConfirm}) =>
+      React.cloneElement(trigger, {onClick: onConfirm})} : blank,
     '@/components/common/layout/StatCard': {StatCard: ({label, value, hint}) =>
       h('div', {'data-stat': label, 'data-hint': hint}, value)},
     '@/components/ui/button': {Button: ({children, title, disabled, onClick, 'aria-label': label}) =>
@@ -206,6 +228,40 @@ test('dashboard does not expose remote status errors or count disconnected balan
   assert.match(document.body.textContent, /accounts.upstreamTimeout/);
   assert.doesNotMatch(document.body.textContent, /private-message|accounts.badgeOnline/);
   assert.match(document.querySelector('[data-stat="dashboard.availableCredits"]').textContent, /^0/);
+});
+
+test('dashboard refreshes income after a delayed manual-stop checkin bill without counting it as available', async t => {
+  const stopped = {...account, manual_disabled: true};
+  const bill = Promise.withResolvers();
+  let reads = 0, income = 0, bills = 0;
+  const heartbeat = await mount(t, 'dashboard', {
+    groups: [{id: null, is_default: true, name: 'Default', auth_dir: '/main'}],
+    list: async () => ({accounts: [stopped]}),
+    status: async () => ({...status, accounts: [{...status.accounts[0], manual_disabled: true}]}),
+    credits: async force => {
+      assert.equal(force, false);
+      bills++;
+      return income === 0 ? bill.promise : credit(122);
+    },
+    creditsFlow: async () => {
+      reads++;
+      return {total: {income, expense: 0, net: income}, daily: []};
+    },
+  });
+  const tile = () => document.querySelector('[title="dashboard.creditsIncomeTip"]').textContent;
+  assert.match(tile(), /\+0$/);
+  const initial = [reads, bills];
+  await act(async () => {
+    income = 100;
+    const result = credit(122);
+    result.meta[account.uid].income_recorded = true;
+    bill.resolve(result);
+  });
+  assert.match(tile(), /\+100$/);
+  assert.deepEqual([reads, bills], [initial[0] + 1, initial[1]]);
+  assert.match(document.querySelector('[data-stat="dashboard.availableCredits"]').textContent, /^0/);
+  await heartbeat();
+  assert.deepEqual([reads, bills], [initial[0] + 2, initial[1] + 1]);
 });
 const statusButton = () => document.querySelector('tbody [title="checkinStatus.query"]');
 const inspect = () => act(async () => statusButton().click());
@@ -1487,4 +1543,271 @@ test('dashboard uses one group’s status and balance for the same account, with
   assert.match(document.body.textContent, /accounts.badgeRevoked/);
   assert.match(document.body.textContent, /singleAccount.reauth/);
   assert.doesNotMatch(document.body.textContent, /singleAccount.busy|hidden/);
+});
+
+
+// 编排复用真实账号页的列表刷新、分组和版本守卫。只替换网络及基础 UI。
+const routingPolicy = {...accountRouting.DEFAULT_ACCOUNT_ROUTING, mirrored: true};
+const routingPool = (id, accounts, local = true) => ({
+  accounts, local_group_pool: local, manageable: true,
+  upstream: {id, is_default: id == null, name: id == null ? 'Default' : 'Group B'},
+});
+const routingServices = (overrides = {}) => ({
+  ...checkinServices, routing: true, routingDrafts: new Map(), routingConfig: async () => routingPolicy,
+  list: async id => routingPool(id, [account]),
+  groups: [{id: 7, name: 'Group B', enabled: true, auth_dir: '/group-b'}],
+  ...overrides,
+});
+const routingRow = (file = account.file) => document.querySelector(`[data-account-file="${file}"]`);
+const routingTier = file => routingRow(file)?.closest('[data-priority]').dataset.priority;
+const routingAction = (label, parent = document) => [...parent.querySelectorAll('button')]
+  .find(button => button.textContent === label || button.getAttribute('aria-label')?.startsWith(label));
+const clickRoute = (label, parent) => act(async () => {
+  const button = routingAction(label, parent);
+  assert.ok(button, `Expected ${label}`);
+  button.click();
+});
+const editRouting = (field, value) => act(async () => {
+  const input = document.querySelector(`input[aria-label="accountRouting.${field}"]`);
+  Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(input, value);
+  input.dispatchEvent(new Event('input', {bubbles: true}));
+});
+
+test('routing guards dirty mode, group, edition, delete failure and browser reload without a second list fetch', async t => {
+  const reads = [];
+  const services = routingServices({
+    list: async id => {
+      reads.push(id);
+      return routingPool(id, [account, {...account, file: 'foreign.json', uid: 'foreign', realm: 'global'}]);
+    },
+    removeGroup: async () => { throw new Error('group is not empty'); },
+  });
+  await mount(t, 'accounts', services);
+  assert.deepEqual(reads, [null]);
+  assert.equal(routingRow('foreign.json'), null);
+  await clickRoute('Group B');
+  assert.deepEqual(reads, [null, 7]);
+  await clickRoute('accountRouting.moveDown', routingRow());
+  assert.equal(routingTier(), '-20');
+  assert.equal(services.routingDrafts.size, 1);
+  await clickRoute('Group B');
+  assert.equal(document.querySelector('[role="alertdialog"]'), null);
+  const leave = new Event('beforeunload', {cancelable: true});
+  window.dispatchEvent(leave);
+  assert.equal(leave.defaultPrevented, true);
+  await clickRoute('accounts.groupDelete');
+  assert.equal(services.routingDrafts.size, 1);
+  let switched = false;
+  await act(async () => { assert.equal(services.realmGuard('global', () => { switched = true; }), true); });
+  await act(async () => document.getElementById('cancelGuard').click());
+  assert.equal(switched, false);
+  for (const target of ['accountRouting.editorClassic', 'accounts.groupDefault']) {
+    await clickRoute(target);
+    assert.ok(document.querySelector('[role="alertdialog"]'));
+    await act(async () => document.getElementById('cancelGuard').click());
+    assert.equal(routingTier(), '-20');
+  }
+  await clickRoute('accounts.groupDefault');
+  await clickRoute('accountRouting.unsavedSwitchConfirm');
+  assert.equal(services.routingDrafts.size, 0);
+  assert.equal(routingTier(), '0');
+  assert.deepEqual(reads, [null, 7, null]);
+  await clickRoute('accountRouting.editorClassic');
+  assert.ok(document.querySelector('tbody tr[data-uid="account-A"]'));
+});
+
+test('routing saves only confirmed changes, blocks concurrent edits and retries failed rows with identity', async t => {
+  const a = {...account, enterprise_id: 'org-A'};
+  const b = {...account, file: 'b.json', nickname: 'Beta', uid: 'account-B'};
+  const writes = [], notices = [];
+  let finish, attempt = 0;
+  const services = routingServices({
+    toast: {ok: message => notices.push(message), err: message => notices.push(message)},
+    list: async id => routingPool(id, [a, b]),
+    savePriorities: async (items, id) => {
+      writes.push({items, id});
+      if (!attempt++) return new Promise(resolve => { finish = resolve; });
+      b.priority = -20;
+      return {ok: true, saved: 1, results: [{ok: true, file: b.file, uid: b.uid, priority: -20}]};
+    },
+    setWeight: async (file, weight, id, expected) => {
+      writes.push({file, weight, id, expected});
+      if (attempt === 1) return {ok: false, file, weight};
+      a.weight = weight;
+      return {ok: true, file, weight};
+    },
+    saveRoutingConfig: async patch => {
+      writes.push(patch);
+      return {...routingPolicy, ...patch, strategy: 'round_robin', reload_hint: 'manual'};
+    },
+  });
+  await mount(t, 'accounts', services);
+  await clickRoute('Group B');
+  for (const file of [a.file, b.file]) await clickRoute('accountRouting.moveDown', routingRow(file));
+  await clickRoute('accountRouting.memberActions', routingRow(a.file));
+  await clickRoute('accountRouting.editWeight');
+  await editRouting('weightTitle', '2.5');
+  await clickRoute('common.confirm');
+  await clickRoute('accountRouting.affinityLabel');
+  await clickRoute('accountRouting.save');
+  const identity = {expected_uid: a.uid, expected_realm: 'cn', expected_enterprise_id: 'org-A'};
+  assert.deepEqual(writes[0], {id: 7, items: [
+    {file: a.file, priority: -20, ...identity},
+    {file: b.file, priority: -20, expected_uid: b.uid, expected_realm: 'cn', expected_enterprise_id: ''},
+  ]});
+  for (const action of ['accountRouting.moveDown', 'accountRouting.refresh', 'accounts.groupDefault',
+    'accountRouting.editorClassic', 'accountRouting.discard', 'accountRouting.save']) {
+    assert.equal(routingAction(action).disabled, true, action);
+  }
+  assert.equal(services.realmGuard('global', () => assert.fail()), true);
+  a.priority = -20;
+  await act(async () => finish({ok: false, saved: 1, results: [
+    {ok: true, file: a.file, uid: a.uid, priority: -20}, {ok: false, file: b.file, error: 'write failed'},
+  ]}));
+  assert.deepEqual(writes[1], {file: a.file, weight: 2.5, id: 7, expected: identity});
+  assert.deepEqual(writes[2], {affinity: false});
+  assert.deepEqual(notices, ['accountRouting.saveFailed']);
+  assert.match(document.body.textContent, /accountRouting.reloadManual/);
+  assert.match(document.body.textContent, /write failed/);
+  assert.equal(services.routingDrafts.get('7:cn').edits.size, 2);
+  await clickRoute('accountRouting.save');
+  assert.deepEqual(writes[3].items.map(item => item.file), [b.file]);
+  assert.deepEqual(writes[4], writes[1]);
+  assert.equal(writes.length, 5);
+  assert.deepEqual(notices, ['accountRouting.saveFailed', 'accountRouting.saved']);
+  assert.equal(services.routingDrafts.size, 0);
+});
+
+test('routing keeps drafts through disable rename, blocks replaced accounts and cannot edit a remote gateway', async t => {
+  let current = {...account};
+  const calls = [];
+  const services = routingServices({
+    list: async id => routingPool(id, [current], false),
+    setDisabled: async (file, disabled, id, expected) => {
+      calls.push({file, disabled, id, expected});
+      current = {...current, file: file + '.disabled', disabled_by_panel: true};
+      return {ok: true, disabled, file: current.file, via: 'rename', message: 'paused'};
+    },
+  });
+  const heartbeat = await mount(t, 'accounts', services);
+  await clickRoute('Group B');
+  assert.equal(routingAction('accountRouting.affinityLabel'), undefined);
+  assert.match(document.body.textContent, /accountRouting.remotePolicy/);
+  await clickRoute('accountRouting.moveDown', routingRow());
+  await clickRoute('accountRouting.memberActions', routingRow());
+  await clickRoute('accountRouting.disable');
+  assert.deepEqual(calls, [{file: account.file, disabled: true, id: 7, expected: {
+    expected_uid: account.uid, expected_realm: 'cn', expected_enterprise_id: '',
+  }}]);
+  assert.equal(routingTier(current.file), '-20');
+  current = {...current, uid: 'another-user'};
+  await heartbeat();
+  assert.equal(routingTier(current.file), '0');
+  assert.equal(routingAction('accountRouting.save').disabled, true);
+  assert.match(document.body.textContent, /accountRouting.accountChanged/);
+  assert.equal(services.routingDrafts.size, 1);
+});
+
+test('routing refuses stale group responses and does not offer ordinary resume during timed cooldown', async t => {
+  const services = routingServices({
+    list: async () => routingPool(null, [account]),
+    status: async () => ({...status, accounts: [{...status.accounts[0], manual_disabled: true,
+      manual_reason: '手动冷却（到期 2099-12-31T23:59:59+00:00）：示例'}]}),
+  });
+  await mount(t, 'accounts', services);
+  await clickRoute('accountRouting.memberActions', routingRow());
+  assert.equal(routingAction('accountRouting.enable'), undefined);
+  assert.equal(routingAction('accountRouting.disable'), undefined);
+  await clickRoute('Group B');
+  assert.equal(routingRow(), null);
+  assert.match(document.body.textContent, /accountRouting.accountChanged/);
+});
+
+test('routing rejected refresh, invalid TTL and malformed policy saves retain the active draft', async t => {
+  let failed = false;
+  const services = routingServices({
+    routingConfig: async () => { if (failed) throw new Error('offline'); return routingPolicy; },
+    saveRoutingConfig: async () => ({ok: false}),
+  });
+  await mount(t, 'accounts', services);
+  await editRouting('affinityTtlLabel', '-20');
+  assert.equal(routingAction('accountRouting.save').disabled, true);
+  await editRouting('affinityTtlLabel', '120');
+  await clickRoute('accountRouting.save');
+  assert.equal(services.routingDrafts.get('default:cn').ttl, '120');
+  failed = true;
+  await clickRoute('accountRouting.refresh');
+  assert.equal(document.querySelector('input[aria-label="accountRouting.affinityTtlLabel"]').value, '120');
+  assert.equal(services.routingDrafts.size, 1);
+  assert.ok(routingAction('accountRouting.save'));
+});
+
+
+test('routing restores only the active group draft and preserves other administrators’ policy changes', async t => {
+  const draft = {
+    groupId: 7, realm: 'cn', edits: new Map([[JSON.stringify(['a.json', account.uid, '', 'cn']), {priority: -20}]]),
+    savedPolicy: routingPolicy, policy: {...routingPolicy, affinity: false}, ttl: '1800',
+  };
+  const current = {...routingPolicy, strategy: 'round_robin', affinity_ttl_seconds: 900};
+  const patches = [];
+  const services = routingServices({
+    routing: false, routingDrafts: new Map([['7:cn', draft]]), routingConfig: async () => current,
+    savePriorities: async (items, id) => {
+      assert.equal(id, 7);
+      return {ok: true, saved: 1, results: [{ok: true, file: account.file, uid: account.uid, priority: -20}]};
+    },
+    saveRoutingConfig: async patch => { patches.push(patch); return {...current, ...patch}; },
+  });
+  await mount(t, 'accounts', services);
+  assert.equal(routingTier(), '-20');
+  assert.equal(document.querySelector('input[aria-label="accountRouting.affinityTtlLabel"]').value, '900');
+  await clickRoute('accountRouting.save');
+  assert.deepEqual(patches, [{affinity: false}]);
+  assert.equal(services.routingDrafts.size, 0);
+});
+
+test('routing API preserves scope, identity and classic weight reload semantics', async () => {
+  const calls = [];
+  const capture = async (url, body) => { calls.push([url, JSON.parse(JSON.stringify(body))]); return {data: {}}; };
+  const client = {interceptors: {response: {use() {}}}, put: capture, post: capture};
+  const modules = {axios: {default: {create: () => client}}, './base-path': {BASE_PATH: ''}, './i18n': {}};
+  const api = {};
+  compile('lib/api.ts')(id => modules[id], api);
+  const expected = {expected_uid: 'shared', expected_realm: 'global', expected_enterprise_id: ''};
+  const items = [{file: 'a #?.json', priority: 0, ...expected}];
+  await api.accountApi.savePriorities(items, 7);
+  await api.accountApi.setWeight(items[0].file, 0, 7, expected, false);
+  await api.accountApi.setWeight('classic.json', 1.5, null);
+  await api.accountApi.setDisabled(items[0].file, false, 7, expected);
+  await api.accountApi.saveRoutingConfig({affinity: false, mirrored: true, reload_hint: 'manual'});
+  await api.proxyApi.saveChatProxy(true);
+  assert.deepEqual(calls, [
+    ['/api/accounts/priorities', {items, upstream_id: 7}],
+    ['/api/accounts/a%20%23%3F.json/weight?upstream_id=7', {weight: 0, ...expected, reload: false}],
+    ['/api/accounts/classic.json/weight', {weight: 1.5}],
+    ['/api/accounts/a%20%23%3F.json/disabled?upstream_id=7', {disabled: false, ...expected}],
+    ['/api/accounts/routing', {affinity: false}],
+    ['/api/settings/chat-proxy', {chat_uses_socks: true}],
+  ]);
+});
+
+
+test('routing keeps confirmed values when refreshing the account list fails after a write', async t => {
+  let failRefresh = false;
+  const services = routingServices({
+    list: async id => {
+      if (failRefresh) throw new Error('offline');
+      return routingPool(id, [account]);
+    },
+    savePriorities: async () => {
+      failRefresh = true;
+      return {ok: true, saved: 1, results: [{ok: true, uid: account.uid, file: account.file, priority: -20}]};
+    },
+  });
+  await mount(t, 'accounts', services);
+  await clickRoute('accountRouting.moveDown', routingRow());
+  await clickRoute('accountRouting.save');
+  assert.equal(routingTier(), '-20');
+  assert.equal(services.routingDrafts.size, 0);
+  assert.match(document.body.textContent, /accounts.refreshFailed/);
 });

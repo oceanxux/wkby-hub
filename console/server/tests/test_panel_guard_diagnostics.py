@@ -96,6 +96,29 @@ class PanelGuardDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             request.assert_awaited_once()
         self._healthy()
 
+    async def test_global_reserve_checks_used_tail_before_paid_chat(self):
+        cycle = dict(CapacityUnit='credit', CycleTotalCapacity='775', CycleUsedCapacity='745.37999994',
+                     CycleRemainCapacity='29.62000006', CycleFrozenCapacity='0', TotalCount=24)
+        source = dict(cycle, Kind='benefit', CycleUsedCapacity='745.379999939999999999999999999999999998')
+        page = dict(Packages=[dict(cycle, PackageCode='trial')], CreditGroups=[source])
+        original = self.f._handle
+
+        async def serve(request):
+            if request.url.path.endswith('/get-user-resource-summary'):
+                self.assertEqual(request.url.host, 'www.workbuddy.ai')
+                return fixtures._ok(page)
+            return await original(request)
+
+        with mock.patch.object(self.f, '_handle', side_effect=serve):
+            self.f._write(realm='global', reserve=29)
+            self.assertEqual((await self.f._chat('global:chat')).status_code, 200)
+            self.f._write(realm='global', reserve=30)
+            self._reserve(await self.f._chat('global:chat'), 'insufficient')
+            source['CycleUsedCapacity'] = 'private-marker'
+            self._reserve(await self.f._chat('global:chat'), 'amount')
+        self.assertEqual(sum(r.url.path.endswith('/chat/completions') for r in self.f.calls), 1)
+        self.assertEqual(sum(r.url.path == '/v3/config' for r in self.f.calls), 1)
+
     async def test_enterprise_preflight_checks_returned_principals_before_spending(self):
         self.f._write(reserve=50, enterprise='org')
         usage = {'limitNum': 120, 'credit': 20}

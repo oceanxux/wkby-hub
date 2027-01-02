@@ -4,6 +4,7 @@ import {useCallback, useRef, useState} from 'react';
 import {ScrollText, RotateCcw, Trash2, ChevronLeft, ChevronRight, TriangleAlert} from 'lucide-react';
 import {useHeartbeat} from '@/lib/use-heartbeat';
 import {requestLogDiagnosis} from '@/lib/request-log-hint';
+import {egressLabel, firstByteMs} from '@/lib/request-log-network';
 import {notify} from '@/lib/toast';
 import {keyApi, logApi, accountApi} from '@/lib/api';
 import {useAsyncAll} from '@/lib/use-async-data';
@@ -218,6 +219,8 @@ export default function LogsPage() {
   const [page, setPage] = useState(1);
   const [detail, setDetail] = useState<RequestLog | null>(null);
   const diagnosis = detail && detail.status >= 400 ? requestLogDiagnosis(detail) : null;
+  const firstByte = firstByteMs(detail);
+  const detailTrigger = useRef<HTMLButtonElement>(null);
 
   const [keyId, setKeyId] = useState('all');
   const [status, setStatus] = useState('all');
@@ -666,9 +669,21 @@ export default function LogsPage() {
               <TableRow
                 key={l.id}
                 className="cursor-pointer border-b border-border/40"
-                onClick={() => setDetail(l)}
+                onClick={(event) => {
+                  detailTrigger.current = event.currentTarget.querySelector('button[aria-haspopup="dialog"]');
+                  setDetail(l);
+                }}
               >
-                <TableCell className="pl-4 text-xs text-muted-foreground">{fmtDateTimeMarked(l.ts)}</TableCell>
+                <TableCell className="pl-4 text-xs text-muted-foreground">
+                  <button
+                    type="button"
+                    aria-haspopup="dialog"
+                    className="-my-1 min-h-6 cursor-pointer rounded text-left hover:underline focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <span className="sr-only">{t('logs.detailTitle', {id: l.id})} </span>
+                    {fmtDateTimeMarked(l.ts)}
+                  </button>
+                </TableCell>
                 <TableCell className="text-xs">{l.key_name || '—'}</TableCell>
                 <TableCell className="font-mono text-xs text-muted-foreground">{l.ip}</TableCell>
                 {/* 本次用的上游账号（issue #69）。账号由上游选、不在响应里回传，
@@ -715,9 +730,8 @@ export default function LogsPage() {
                   )}
                 </TableCell>
                 {/* 首帧延迟（issue #493）：上游第一个带负载的 `data:` 帧到达时刻，
-                    不区分 role/推理/正文，与上游 TTFB 同口径。它比首字早得多，
-                    判断「建连/排队快慢」看这一列；非流式与空流没有帧，显示 —。
-                    注意用 != null 判断：0 是合法值（同一秒内就回帧）。 */}
+                    不区分 role/推理/正文。保活字节可能更早到达，详情另列首字节延迟。
+                    非流式与空流没有帧，显示 —。不足一毫秒时 0 也是合法值。 */}
                 <TableCell className="text-xs tabular-nums text-muted-foreground">
                   {l.first_frame_ms != null ? (
                     fmtLatency(l.first_frame_ms)
@@ -837,14 +851,25 @@ export default function LogsPage() {
         </div>
       </section>
 
-      <Drawer open={!!detail} onOpenChange={(v) => !v && setDetail(null)}>
-        <DrawerContent>
+      <Drawer autoFocus open={!!detail} onOpenChange={(v) => !v && setDetail(null)}>
+        <DrawerContent onCloseAutoFocus={(event) => {
+          if (detailTrigger.current?.isConnected) {
+            event.preventDefault();
+            detailTrigger.current.focus({preventScroll: true});
+          }
+          detailTrigger.current = null;
+        }}>
           <DrawerHeader>
             <DrawerTitle>{t('logs.detailTitle', {id: detail?.id ?? ''})}</DrawerTitle>
             <DrawerDescription>{detail ? fmtDateTime(detail.ts) : ''}</DrawerDescription>
           </DrawerHeader>
           {detail && (
-            <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 pb-8 text-xs">
+            <div
+              role="region"
+              aria-label={t('logs.detailTitle', {id: detail.id})}
+              tabIndex={0}
+              className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 pb-8 text-xs focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+            >
               {diagnosis && (
                 <aside className="flex flex-wrap items-center gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 leading-relaxed text-amber-900 dark:text-amber-100">
                   <div className="min-w-0 flex-1 basis-56 [overflow-wrap:anywhere]">
@@ -904,6 +929,12 @@ export default function LogsPage() {
                 ['model', t('logs.rowModel'), detail.model || '—'],
                 ['mapped', t('logs.rowMappedModel'), detail.mapped_model || '—'],
                 ['status', t('logs.rowStatus'), String(detail.status)],
+                ['egress', t('logs.rowEgress'), egressLabel(detail.egress_route, isAdmin, t)],
+                [
+                  'firstByte',
+                  t('logs.rowFirstByte'),
+                  firstByte != null ? fmtLatency(firstByte) : t('logs.notCollected'),
+                ],
                 [
                   'firstFrame',
                   t('logs.rowFirstFrame'),

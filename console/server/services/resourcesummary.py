@@ -155,13 +155,18 @@ def enterprise_usage(response, uid: str, enterprise: str) -> tuple[Decimal | Non
     return max(Decimal(0), limit - used), _first_time((page,), 'cycleendtime', 'cycleresettime')
 
 
-def _amount(obj: dict, *fields: str) -> Decimal | None:
+def _amount(obj: dict, *fields: str, cycle_used: bool = False) -> Decimal | None:
     for name in fields:
         if name in obj:
             raw = obj[name]
-            # 只允许第八位之后补零，不能在核账前把真实的第九位舍掉。限制展开指数的长度。
-            value = format(raw, 'f') if isinstance(raw, Decimal) and -30 <= raw.as_tuple().exponent <= 10 else str(raw)
+            # 只在完整的个人周期中核对已用量尾差。明细、余额和企业额度仍须精确。
+            used = cycle_used and name == 'cycleusedcapacity'
+            minimum = -62 if used else -30
+            fixed = isinstance(raw, Decimal) and minimum <= raw.as_tuple().exponent <= 10
+            value = format(raw, 'f') if fixed else str(raw)
             if len(value) > 32 or not _AMOUNT.fullmatch(value) or Decimal(value) > _LIMIT:
+                if used:
+                    return spendbalance.summary_used_decimal(value)
                 raise ValueError('套餐额度无效')
             return Decimal(value)
     return None
@@ -264,7 +269,7 @@ def packages(items: list, *, detail: bool = False) -> list[Package]:
         # 周期总量出现但缺少周期余额时，不能拿整个套餐的余额冒充本周期余额。
         remain = _amount(fields, *_CYCLE_REMAIN)
         size = _amount(fields, *_CYCLE_SIZE)
-        used = _amount(fields, *_CYCLE_USED)
+        used = _amount(fields, *_CYCLE_USED, cycle_used=not detail and size is not None and remain is not None)
         frozen = _amount(fields, 'cyclefrozencapacity')
         previous_zero = False
         # 一次性资源的明细可能带一整组零值周期字段。只接受有明确正容量的精确字段。

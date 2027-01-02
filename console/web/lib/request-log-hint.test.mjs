@@ -203,6 +203,33 @@ test('channel verification is a terminal error with a fixed code in redacted sum
   assert.equal(JSON.parse(legacyStream.summary).terminal_status, 502);
 });
 
+test('Codex guidance requires a confirmed upstream rejection and relevant China edition context', () => {
+  const row = {realm: 'cn', protocol: 'responses', channel: 'other', status: 400,
+    error: JSON.stringify({error: {code: 'channel_check_rejected'}})};
+  for (const extra of [{}, {channel: 'codex', protocol: undefined}, {channel: null, error: JSON.stringify(channelError)}]) {
+    const result = requestLogDiagnosis({...row, ...extra});
+    assert.equal(result.hint, 'logs.hintChannelCodexCn');
+    assert.deepEqual(JSON.parse(result.summary), {
+      realm: 'cn', http: 400, account: 'unknown', codes: ['channel_check_rejected'],
+    });
+  }
+  const stream = requestLogDiagnosis({...row, stream: true,
+    error: JSON.stringify({http_status: 200, error: {code: 'channel_check_rejected'}})});
+  assert.equal(stream.hint, 'logs.hintChannelCodexCn');
+  assert.equal(stream.openingStatus, 200);
+  assert.equal(JSON.parse(stream.summary).terminal_status, 400);
+  for (const extra of [{realm: 'global', channel: 'codex'}, {realm: undefined}, {protocol: 'anthropic'},
+    {protocol: undefined, model: 'codex', ua: 'codex'}]) {
+    assert.equal(requestLogDiagnosis({...row, ...extra}).hint, 'logs.hintChannel');
+  }
+  for (const extra of [{status: 200}, {error: '{"code":11128}'}, {error: '{"error":{"code":"content_blocked"}}'},
+    {error: '{"error":{"code":"invalid_tool_choice"}}'}, {error: '请求转换失败'}, {error: null}]) {
+    const result = requestLogDiagnosis({...row, channel: 'codex', ...extra});
+    assert.notEqual(result.hint, 'logs.hintChannelCodexCn');
+    assert.doesNotMatch(result.summary, /channel_check_rejected/);
+  }
+});
+
 test('11128 distinguishes explicit security policy and generic rejections without assuming the channel', () => {
   for (const [error, code, hint] of [
     [{code: 11128, msg: 'Request blocked. Please send it again.'}, 'request_rejected', 'hintRejected'],
@@ -335,7 +362,10 @@ test('untrusted or missing fields cannot supply codes, identifiers or a waiting 
 test('every diagnostic has a localized explanation', () => {
   for (const locale of ['zh-CN', 'zh-TW', 'en', 'ja', 'ko']) {
     const path = new URL('./i18n/locales/' + locale + '.json', import.meta.url);
-    const {logs, creditQueue} = JSON.parse(readFileSync(path, 'utf8'));
+    const {logs, keys, creditQueue} = JSON.parse(readFileSync(path, 'utf8'));
+    for (const hint of [logs.hintChannelCodexCn, keys.exportCodexCnHint]) {
+      for (const term of ['Responses', 'Codex', 'WorkBuddy']) assert.ok(hint.includes(term), locale + ' ' + term);
+    }
     for (const key of ['panel', 'gateway', 'unknown']) assert.ok(logs.reserveSource[key]?.trim(), locale + key);
     for (const key of reserveReasons) assert.ok(logs.reserveReason[key]?.trim(), locale + key);
     for (const key of balanceReasons) assert.ok(creditQueue.unknownReason[key]?.trim(), locale + key);

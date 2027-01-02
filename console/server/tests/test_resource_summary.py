@@ -359,6 +359,20 @@ class PersonalResources(IsolatedAsyncioTestCase):
                 result = await self.fetch(httpx.Response(200, content=invalid), _strict_credits=strict)
                 self.assertEqual(result[:2], (False, None))
 
+    async def test_display_and_verified_balance_reconcile_only_complete_cycle_used_tails(self):
+        tail = '745.379999939999999999999999999999999998'
+        row = package('reward', '29.62000006', CycleTotalCapacity='775', CycleUsedCapacity=tail)
+        payload = json.dumps({'code': 0, 'data': {'Packages': [row]}})
+        for body in (payload, payload.replace(json.dumps(tail), tail)):
+            for strict in (False, True):
+                result = await self.fetch(httpx.Response(200, text=body), realm='global', _strict_credits=strict)
+                self.assertEqual(result[:2], (True, 29.62000006))
+        for invalid in (dict(row, CycleUsedCapacity='745.379999939'), dict(row, CycleTotalCapacity=776),
+                        package('reward', '29.62000006', CycleUsedCapacity=tail)):
+            self.assertEqual((await self.fetch(ok({'Packages': [invalid]})))[:2], (False, None))
+        with self.assertRaises(ValueError):
+            resourcesummary.packages([row], detail=True)
+
     async def test_display_and_verified_balance_handle_frozen_credits_once(self):
         for balance in ('68.75', '70'):
             with self.subTest(balance=balance):

@@ -360,6 +360,44 @@ class BindingApiTest(_Base):
         self.assertFalse(self.client.get('/api/settings/proxy').json()['global_proxy_enabled'])
         self.assertEqual(self.client.get('/api/settings/proxy').json()['source'], 'off')
 
+    def test_invalid_global_proxy_does_not_partially_disable_existing_proxy(self):
+        self.client.put('/api/settings/proxy', json={'http_proxy': 'http://p:1', 'global_proxy_enabled': True})
+        result = self.client.put('/api/settings/proxy', json={
+            'global_proxy_enabled': False, 'http_proxy': 'http://p:2', 'update_proxy': 'invalid',
+        })
+        self.assertEqual(result.status_code, 400)
+        self.assertEqual(config.effective_http_proxy(), 'http://p:1')
+        self.assertEqual(self.client.put('/api/settings/proxy', json={'global_proxy_enabled': 'false'}).status_code, 400)
+
+    def test_pool_and_routing_values_are_validated_before_changes(self):
+        url = '/api/settings/proxy-pool'
+        original = self.client.put(url, json={'enabled': True, 'account_mode': 'proxy', 'exit_concurrency': 4})
+        self.assertEqual(original.status_code, 200)
+        for edit in ({'enabled': 'false'}, {'interval_seconds': False}, {'interval_seconds': 2.5},
+                     {'account_concurrency': 1.2}, {'exit_concurrency': 0.1}, {'account_mode': 'invalid'}):
+            with self.subTest(edit=edit):
+                result = self.client.put(url, json={'enabled': False, **edit})
+                self.assertEqual(result.status_code, 400)
+                self.assertTrue(config.proxy_pool_config()['enabled'])
+                self.assertEqual(config.proxy_routing_config()['account_mode'], 'proxy')
+                self.assertEqual(config.proxy_routing_config()['exit_concurrency'], 4)
+        self.assertEqual(db.get_setting('proxy_routing'), {'account_mode': 'proxy', 'exit_concurrency': 4})
+
+    def test_only_empty_strings_can_clear_a_saved_proxy_address(self):
+        url = '/api/settings/proxy'
+        settings = {'http_proxy': 'http://p:1', 'update_proxy': 'http://q:2'}
+        self.assertEqual(self.client.put(url, json=settings).status_code, 200)
+        for key in settings:
+            for invalid in (False, None, [], {}, 0, 'http://name:123/secret@proxy.example:80'):
+                with self.subTest(key=key, invalid=invalid):
+                    result = self.client.put(url, json={key: invalid})
+                    self.assertEqual(result.status_code, 400)
+                    self.assertNotIn('secret', result.text)
+                    self.assertEqual(db.get_setting(key), settings[key])
+        self.assertEqual(self.client.put(url, json={'http_proxy': '', 'update_proxy': ''}).status_code, 200)
+        for key in settings:
+            self.assertEqual(db.get_setting(key), '')
+
     def test_delete_and_rename_follow_bindings(self) -> None:
         self.client.post('/api/proxy-routes/px-a/accounts',
                          json={'files': ['workbuddy-a.json'], 'bound': True})

@@ -219,6 +219,8 @@ def update_upstream(upstream_id: object, patch: dict) -> dict | None:
 
 
 def _update_group(current: dict, patch: dict) -> dict | None:
+    if 'local_cache_guard' in patch:
+        raise ValueError('缓存保护状态只能通过专用接口修改')
     if 'local_pin_state' in patch:
         raise ValueError('固定接单的运行状态不能直接修改')
     fields: dict[str, object] = {}
@@ -257,6 +259,7 @@ def _update_group(current: dict, patch: dict) -> dict | None:
         if changed and (not _same_dir(fields.get('auth_dir', current['auth_dir']), current['auth_dir'])
                         or not _same_base(fields.get('base_url', current['base_url']), current['base_url'])):
             fields['account_rebound_at'] = fields['updated_at']
+            fields['local_cache_guard'] = '{}'
         assignments = ', '.join(f'{k} = ?' for k in fields)
         db.execute(f'UPDATE upstreams SET {assignments} WHERE id = ?',
                    (*fields.values(), current['id']))

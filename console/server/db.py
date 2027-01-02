@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from . import config
-from .logsafe import has_credentials, redact_log_error, redact_log_text
+from .logsafe import has_credentials, redact_log_error, redact_log_text, safe_egress_label
 
 logger = logging.getLogger('workbuddy.db')
 
@@ -189,6 +189,12 @@ CREATE TABLE IF NOT EXISTS request_logs (
   -- 这一列。NULL = 未采集（非流式、只有保活与 [DONE] 的空流，或本列上线前的
   -- 历史记录）。
   first_frame_ms    INTEGER,
+  -- 首字节到达时刻（ms）：第一个非空响应体分块（含建连和等待响应时间）。
+  -- 与 first_frame_ms 对比可区分「建连/TTFB」与「上游开始出帧」。
+  first_byte_ms     INTEGER,
+  -- 本次请求的出口标签（线路名 / direct / global / internal）；NULL=未采集或旧记录，
+  -- 存量与远端上游无法感知的调用保持为空，绝不写代理地址与凭据。
+  egress_route      TEXT,
   ua                TEXT,
   error             TEXT,
   stream            INTEGER DEFAULT 0,
@@ -517,6 +523,7 @@ CREATE TABLE IF NOT EXISTS upstreams (
   -- 仅同址独立目录分组使用。运行状态只由调度器维护，不随分组配置对外返回。
   local_single_account INTEGER NOT NULL DEFAULT 0,
   local_pin_state TEXT NOT NULL DEFAULT '{}',
+  local_cache_guard TEXT NOT NULL DEFAULT '{}',
   local_expiring_first INTEGER NOT NULL DEFAULT 0,
   -- 最近一次实际更换实例或账号目录的时刻。变更前的短 UID 不足以标识当前池内的账号。
   account_rebound_at INTEGER NOT NULL DEFAULT 0,
@@ -924,6 +931,9 @@ _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ('request_logs', 'first_token_ms', 'INTEGER'),
     # 首帧延迟：可空（同上）。与 first_token_ms 分开存，见建表注释。
     ('request_logs', 'first_frame_ms', 'INTEGER'),
+    # 首字节（建连/TTFB）与出口标签：可空，旧库自动补列。
+    ('request_logs', 'first_byte_ms', 'INTEGER'),
+    ('request_logs', 'egress_route', 'TEXT'),
     # 版本（cn / global）：界面按版本切换时日志与统计要跟着切。
     # 历史记录为 NULL —— 读的时候按 cn 归类（见 realm_of_model 的注释）。
     ('request_logs', 'realm', 'TEXT'),
@@ -950,6 +960,7 @@ _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ('upstreams', 'container', "TEXT NOT NULL DEFAULT ''"),
     ('upstreams', 'local_single_account', 'INTEGER NOT NULL DEFAULT 0'),
     ('upstreams', 'local_pin_state', "TEXT NOT NULL DEFAULT '{}'"),
+    ('upstreams', 'local_cache_guard', "TEXT NOT NULL DEFAULT '{}'"),
     ('upstreams', 'local_expiring_first', 'INTEGER NOT NULL DEFAULT 0'),
     ('upstreams', 'account_rebound_at', 'INTEGER NOT NULL DEFAULT 0'),
     # 积分额度与已用量（issue #27）。存量密钥为 0/0 = **不限积分**，行为不变。
@@ -1301,13 +1312,15 @@ def executemany(sql: str, seq: Iterable[Iterable[Any]]) -> None:
 
 
 # ── settings ─────────────────────────────────────────────
-def get_setting(key: str, default: Any = None) -> Any:
+def get_setting(key: str, default: Any = None, *, strict: bool = False) -> Any:
     row = query_one('SELECT value FROM settings WHERE key = ?', (key,))
     if not row:
         return default
     try:
         return json.loads(row['value'])
     except Exception:
+        if strict:
+            raise
         return default
 
 
@@ -1358,6 +1371,46 @@ def set_setting(key: str, value: Any) -> None:
         'ON CONFLICT(key) DO UPDATE SET value = excluded.value',
         (key, json.dumps(value, ensure_ascii=False)),
     )
+
+
+def delete_setting(key: str) -> None:
+    """Delete one JSON setting under the database lock."""
+    execute('DELETE FROM settings WHERE key = ?', (key,))
+
+
+def update_setting(key: str, updater: Any, default: Any = None, *, strict: bool = False) -> Any:
+    """Atomic read-modify-write of a JSON setting (BEGIN IMMEDIATE).
+
+    Used by cross-process merge-safe persistence: multiple managers/workers may
+    update the same key concurrently without losing each other's entries.
+    """
+    with _lock:
+        conn = connect()
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            row = conn.execute('SELECT value FROM settings WHERE key = ?', (key,)).fetchone()
+            current = default
+            if row is not None:
+                try:
+                    current = json.loads(row['value'])
+                except Exception:
+                    if strict:
+                        raise
+                    current = default
+            updated = updater(current)
+            conn.execute(
+                'INSERT INTO settings(key, value) VALUES(?, ?) '
+                'ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+                (key, json.dumps(updated, ensure_ascii=False)),
+            )
+            conn.commit()
+            return updated
+        except Exception:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            raise
 
 
 # ── 用量累计 ─────────────────────────────────────────────
@@ -1874,16 +1927,18 @@ def _insert_request_log(conn: sqlite3.Connection, fields: dict) -> None:
         settled = 0 if protocol == 'video' and fields.get('task_id') else 1
     conn.execute(
         'INSERT INTO request_logs(ts, key_id, ip, model, mapped_model, status, '
-        'prompt_tokens, completion_tokens, latency_ms, first_token_ms, first_frame_ms, ua, error, '
+        'prompt_tokens, completion_tokens, latency_ms, first_token_ms, first_frame_ms, '
+        'first_byte_ms, egress_route, ua, error, '
         'stream, credit, realm, account, cache_hit_tokens, cache_miss_tokens, '
         'cache_write_tokens, effort, channel, cost, account_expected, protocol, task_id, '
         'task_status, settled, reservation_id, video_upstream_id, account_upstream_id) '
-        'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         (fields.get('ts'), fields.get('key_id'), fields.get('ip'),
          fields.get('model'), fields.get('mapped_model'), fields.get('status'),
          fields.get('prompt_tokens'), fields.get('completion_tokens'),
          fields.get('latency_ms'), fields.get('first_token_ms'),
-         fields.get('first_frame_ms'), fields.get('ua'),
+         fields.get('first_frame_ms'), fields.get('first_byte_ms'),
+         safe_egress_label(fields.get('egress_route'), admin=True), fields.get('ua'),
          redact_log_error(fields.get('error')), fields.get('stream'), fields.get('credit'),
          fields.get('realm'), clean_account_label(account) if account is not None else None,
          fields.get('cache_hit_tokens'),

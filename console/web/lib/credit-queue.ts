@@ -1,4 +1,4 @@
-import type {CreditQueuePlan} from './types';
+import type {CreditQueuePlan, CreditQueueStatus} from './types';
 
 export const QUEUE_LIMITS = {
   slots: [1, 50],
@@ -23,6 +23,17 @@ export function queueUnknownReasons(reasons: Record<string, number> | undefined,
   });
   if (counts.length !== Object.keys(reasons).length || counts.reduce((sum, entry) => sum + entry.count, 0) !== total) return [];
   return counts.sort((a, b) => b.count - a.count);
+}
+
+// 旧版本只返回 running。拒绝未知阶段或矛盾的计数，不直接拿上游字段做翻译键。
+export function queueProgress({running, groups, progress}: CreditQueueStatus) {
+  if (!running || !progress) return null;
+  const {stage, group_id, checked, unknown} = progress;
+  if (!['status', 'pacing', 'balance', 'write'].includes(stage)
+      || !Number.isSafeInteger(group_id) || !Number.isSafeInteger(checked) || !Number.isSafeInteger(unknown)
+      || unknown < 0 || unknown > checked) return null;
+  const group = groups.find(g => g.id === group_id && !g.reason);
+  return group ? {group, stage, checked, unknown} : null;
 }
 
 export function queueDraft(plan: CreditQueuePlan): QueueDraft {

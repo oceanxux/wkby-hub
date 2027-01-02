@@ -15,12 +15,15 @@ import time
 from urllib.parse import quote
 from weakref import WeakValueDictionary
 
-from .. import db, upstreamsvc
+from .. import config, db, upstreamsvc
 from . import accountcache, accountrisk, credits, globalinit, reload, renew, taskpacing, taskrun, updater, wb2api
 from .realm import routable_realm
 
 logger = logging.getLogger(__name__)
 
+# HTTPX 的读取超时只约束相邻两段数据。管理端每次读取或启停另限总时长，
+# 避免慢速响应无限期占用巡检和人工操作共用的写锁。
+_UPSTREAM_TIMEOUT = 20
 _KEY = 'credit_queue'
 _PREFIX = '额度排队：'
 _DEFAULT = {'enabled': False, 'slots': 2, 'threshold': 100, 'interval_minutes': 5}
@@ -34,7 +37,7 @@ _scheduler: asyncio.Task | None = None
 _running: asyncio.Task | None = None
 _restoring = False
 _next_due = 0.0
-_plan_changed: asyncio.Event | None = None
+_active_round: _Round | None = None
 
 
 @dataclass
@@ -42,6 +45,12 @@ class _Writes:
     # 只锁一次状态位变更。管理员在查分期间接管时，旧决策在写入前作废。
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     version: int = 0
+
+    def changed(self) -> None:
+        self.version += 1
+        current = _active_round
+        if current and current.writer is self:
+            current.interrupt.set()
 
 
 _writes: WeakValueDictionary = WeakValueDictionary()
@@ -87,8 +96,8 @@ def set_plan(body: dict) -> None:
     plan = {k: body[k] for k in _DEFAULT}
     db.set_setting(_KEY, dict(plan, revision=secrets.token_hex(8)))
     _next_due = 0.0
-    if _plan_changed is not None:
-        _plan_changed.set()
+    if current := _active_round:
+        current.interrupt.set()
 
 
 class QueueConflict(Exception):
@@ -204,19 +213,23 @@ def status() -> dict:
             'managed': len(state['managed']) - pending, 'pending': pending, 'exempt': len(state['exempt']),
             'last_round': _summary(last),
         })
-    return {'plan': plan, 'groups': groups, 'running': _guard.locked(), 'restoring': _restoring}
+    result = {'plan': plan, 'groups': groups, 'running': _guard.locked(), 'restoring': _restoring}
+    current = _active_round
+    if result['running'] and current:
+        result['progress'] = current.progress.copy()
+    return result
 
 
 @asynccontextmanager
 async def manual_change(group: dict):
     """人工停用、启用、强制冷却与队列写前复核 + 写入串行。"""
     writer = _writer(group)
-    writer.version += 1
+    writer.changed()
     async with writer.lock:
         try:
             yield
         finally:
-            writer.version += 1
+            writer.changed()
 
 
 def note_manual_change(group: dict, uid: str, disabled: bool) -> None:
@@ -291,6 +304,13 @@ def _valid_balance(value: object) -> bool:
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
 
+def _balance_timeout() -> int:
+    # 严格核验含风险状态读取与一次查账。启用每分钟出口限额时给限流器留出一个窗口。
+    # 管理员配置的账号间隔在此之前单独等待，不占查账时间。
+    window = 60 if config.proxy_routing_config().get('exit_rate_per_min') else 0
+    return max(1, config.TENCENT_TIMEOUT) + 15 + window
+
+
 class _Round:
     """一个分组的一轮巡检。只基于本轮查询成功的余额做决策。"""
 
@@ -311,6 +331,14 @@ class _Round:
         # 与本轮实查的余额一一对应，只在内存中保留，不能写入队列设置。
         self.sessions: dict[str, str] = {}
         self.valid_until: dict[str, int] = {}
+        self.interrupt = asyncio.Event()
+        self.checked = 0
+        self.stage('status')
+
+    def stage(self, name: str) -> None:
+        # 状态接口可在其它线程读取。整份替换，仅含分组编号、阶段和本组计数。
+        self.progress = {'group_id': self.group['id'] or 0, 'stage': name,
+                         'checked': self.checked, 'unknown': self.last['unknown']}
 
     def check(self) -> None:
         if self.version != self.writer.version or _plan() != self.plan:
@@ -329,9 +357,14 @@ class _Round:
 
     async def read(self) -> dict[str, dict]:
         self.check()
+        self.stage('status')
         files = await asyncio.to_thread(wb2api.list_auth_accounts, self.path)
         self.check()
-        status = await wb2api.get_status(**self.endpoint)
+        try:
+            async with asyncio.timeout(_UPSTREAM_TIMEOUT):
+                status = await wb2api.get_status(**self.endpoint)
+        except TimeoutError:
+            raise _Pause('offline') from None
         self.check()
         if not status.get('connected') or not isinstance(status.get('accounts'), list):
             raise _Pause('offline')
@@ -375,8 +408,11 @@ class _Round:
 
     async def balance(self, account: dict) -> bool:
         self.check()
-        await self.pacer.wait(interrupt=_plan_changed)
+        if self.pacer.enabled and self.pacer.started:
+            self.stage('pacing')
+        await self.pacer.wait(interrupt=self.interrupt)
         self.check()
+        self.stage('balance')
         uid = account['uid']
         self.balances.pop(uid, None)
         self.sessions.pop(uid, None)
@@ -399,8 +435,9 @@ class _Round:
             auth['_strict_credits'] = True
             auth['_credit_file'] = account['file']
             auth['_credit_verification'] = verification
-            ok, value, _, cached, *_ = await credits.get_credits(
-                auth, force=True, nickname=auth['nickname'])
+            async with asyncio.timeout(_balance_timeout()):
+                ok, value, _, cached, *_ = await credits.get_credits(
+                    auth, force=True, nickname=auth['nickname'])
             if cached is not False:
                 return self.unknown('stale')
             if ok is not True or 'reason' in verification:
@@ -421,6 +458,8 @@ class _Round:
             return self.unknown('timeout')
         except Exception:  # 不记上游异常原文，可能含敏感字段。
             return self.unknown(verification.get('reason'))
+        finally:
+            self.checked += 1
 
     def check_deadlines(self, involved: set[str]) -> None:
         # 即使登录态未变，查分、等候下一账号或复核 /status 也可能跨过账单截止时刻。
@@ -475,6 +514,9 @@ class _Round:
         original = self.accounts[uid]
         realm = original['realm']
         managed = self.state['managed']
+        # 本轮开始前管理员就可能已持锁。无需等慢操作结束后再丢弃旧决策。
+        if self.writer.lock.locked():
+            raise _Pause('changed')
         async with self.writer.lock:
             live = await self.read()
             current = live.get(uid)
@@ -524,8 +566,10 @@ class _Round:
                     undo_intent()
                     raise
             try:
-                ok, _, code = await wb2api.set_manual_disabled(
-                    uid, disable, reason, report_rejection=True, **self.endpoint)
+                self.stage('write')
+                async with asyncio.timeout(_UPSTREAM_TIMEOUT):
+                    ok, _, code = await wb2api.set_manual_disabled(
+                        uid, disable, reason, report_rejection=True, **self.endpoint)
             except Exception:
                 ok, code = False, 'error'
             if not ok and code in ('no_route', 'not_found', 'rejected'):
@@ -655,7 +699,7 @@ class _Round:
 
 
 async def _execute(plan: dict, restore: bool) -> None:
-    global _next_due
+    global _next_due, _active_round
     pacer = taskpacing.AccountPacer('credit_queue', taskpacing.delay_bounds())
     for group, reason in _groups():
         if _plan() != plan:
@@ -663,25 +707,25 @@ async def _execute(plan: dict, restore: bool) -> None:
         if reason:
             continue
         try:
-            await _Round(group, plan, restore, pacer).run()
+            _active_round = _Round(group, plan, restore, pacer)
+            await _active_round.run()
         except Exception as exc:
             logger.warning('额度排队分组 %s 无法运行：%s', group['id'], type(exc).__name__)
+        finally:
+            _active_round = None
     if _plan() == plan:
         _next_due = time.monotonic() + plan['interval_minutes'] * 60
 
 
-def _finished(task: asyncio.Task) -> None:
-    global _restoring, _plan_changed
+def _release() -> None:
+    global _restoring
     _restoring = False
-    _plan_changed = None
     _guard.release()
-    if not task.cancelled() and task.exception():
-        logger.warning('额度排队任务异常：%s', type(task.exception()).__name__)
 
 
 def start_round(*, restore: bool = False) -> asyncio.Task:
     """后台运行，手动与定时共用非阻塞锁，不让慢查询拖住 HTTP 请求或堆积轮次。"""
-    global _running, _restoring, _plan_changed
+    global _running, _restoring
     plan = _plan()
     if restore == plan['enabled']:
         raise QueueConflict('请先关闭并保存排队设置' if restore else '请先开启并保存排队设置')
@@ -689,9 +733,26 @@ def start_round(*, restore: bool = False) -> asyncio.Task:
     if not _guard.acquire(blocking=False):
         raise QueueConflict('额度排队正在运行，请稍后重试')
     _restoring = restore
-    _plan_changed = asyncio.Event()
-    _running = loop.create_task(_execute(plan, restore))
-    _running.add_done_callback(_finished)
+    started = False
+
+    async def execute():
+        nonlocal started
+        started = True
+        try:
+            await _execute(plan, restore)
+        finally:
+            # 等待一个已经结束的 Task 不会让出事件循环。必须在它返回前解锁，
+            # 否则立即重试仍会遇到“正在运行”，旧回调也不能再动新一轮的锁。
+            _release()
+
+    def finished(task: asyncio.Task) -> None:
+        if not started:  # 第一次调度前已取消，协程的 finally 不会执行。
+            _release()
+        if not task.cancelled() and task.exception():
+            logger.warning('额度排队任务异常：%s', type(task.exception()).__name__)
+
+    _running = loop.create_task(execute())
+    _running.add_done_callback(finished)
     return _running
 
 

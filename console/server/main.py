@@ -21,7 +21,7 @@ from .iputil import client_ip
 from .stdio_utf8 import force_utf8_stdio
 from .routers import (
     accounts, accountrisk as accountrisk_router, anthropic, auth, balance, gateway, keys, logs,
-    maintenance, media, models,
+    cacheguard, maintenance, media, models,
     playground,
     pgsync as pgsync_router, redpackets, responses, security as security_router,
     proxies, settings, stats, studio, system, tap as tap_router, tokens, upstreams,
@@ -29,7 +29,7 @@ from .routers import (
 )
 from .services import (
     accountlog, accountrisk, autoupdate, cooling, creditqueue, dailyplan, dbmaintenance, gatewaycors,
-    globalinit, modelrecovery, pgsync, proxyrefresh, renew, speedhealth, tasklog, taskrun, watchdog, wecom,
+    globalinit, grouppool, modelrecovery, pgsync, proxyrefresh, renew, speedhealth, tasklog, taskrun, watchdog, wecom,
 )
 
 # 最早时刻把标准输出/错误钉成 UTF-8：Windows 中文区域默认按 cp936 编码，日志里
@@ -70,6 +70,12 @@ async def lifespan(app: FastAPI):
 def _start_services() -> None:
     config.ensure_dirs()
     db.connect()
+    # 本地分组池的冷却/模型台账/限流退避计数跨重启持久化：启动加载、后台批量落盘。
+    # 内部全程 best-effort，DB 故障只降级为内存态，不阻断启动。
+    try:
+        grouppool.start_persistence()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('本地分组池冷却持久化启动失败（将仅使用内存态）: %s', exc)
     security.load_users()  # 首次启动会自动生成管理员并打印一次密码
     weak_admins = security.weak_admin_passwords()
     if weak_admins:
@@ -125,9 +131,26 @@ def _start_services() -> None:
     # 自动更新：按「设置 → 更新」里的开关与时间窗定时检测并执行一键更新。
     # 默认关闭；真正的更新仍走 updater.start_update（与按钮同一条路）。
     autoupdate.start_scheduler()
+    _warn_egress_capacity()
+
+
+def _warn_egress_capacity() -> None:
+    """启动时检查账号数/出口数并打单出口风险告警（不阻断启动）。"""
+    try:
+        from .services import egress, proxyroutes
+        accounts = len(proxyroutes.account_rows())
+        enabled = sum(1 for on in config.proxy_route_enabled().values() if on)
+        report = egress.capacity_report(accounts, enabled)
+        egress.warn_capacity(report)
+    except Exception:  # noqa: BLE001 —— 启动告警旁路，失败不影响服务
+        pass
 
 
 async def _stop_services() -> None:
+    try:
+        grouppool.stop_persistence()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('本地分组池冷却持久化落盘失败: %s', exc)
     dbmaintenance.stop_scheduler()
     tasklog.stop_collector()
     accountrisk.stop()
@@ -196,7 +219,7 @@ def _warn_if_exposed() -> None:
 
 app = FastAPI(
     title='WorkBuddy Manager',
-    version='2.19.4',
+    version='2.20.0',
     lifespan=lifespan,
     # 生产环境默认关闭交互式文档与 OpenAPI 描述：
     # 它们会把管理接口全貌（路径、参数、结构）暴露给任何未认证访问者，
@@ -583,6 +606,7 @@ if config.GZIP_ENABLED:
 app.include_router(auth.router)
 app.include_router(accounts.router)
 app.include_router(accountrisk_router.router)
+app.include_router(cacheguard.router)
 app.include_router(keys.router)
 # 红包：批量发放带额度的密钥（与密钥同属「分发」这件事，所以挨着放）
 app.include_router(redpackets.router)

@@ -147,7 +147,7 @@ export function mergePoolStatus(
         checkin_supported: false, credits: null, creditRestricted: false, needs_relogin: false,
         disabled: null, disabled_reason: '', auth_status: null, manual_disabled: null, manual_reason: '',
         cooling: null, cool_reason: '', cool_remaining_sec: null, rate_limited_models: [],
-        healthy: null, refresh_risk: null, success_count: null, err_total: null, in_flight: null,
+        healthy: null, refresh_risk: null, cache_guard_paused: false, success_count: null, err_total: null, in_flight: null,
       } satisfies Account;
     }
     if (a.disabled_by_panel) {
@@ -209,6 +209,7 @@ export function mergePoolStatus(
       // 停用后状态位由上游持有，本页靠心跳拿到新值；不取的话徽章要等下次整页
       // 刷新才更新，点了按钮看着没反应。
       refresh_risk: (p.refresh_risk as Account['refresh_risk']) ?? null,
+      cache_guard_paused: p.cache_guard_paused === true,
       manual_disabled: typeof p.manual_disabled === 'boolean' ? p.manual_disabled : null,
       manual_reason: typeof p.manual_reason === 'string' ? p.manual_reason : '',
       in_flight: typeof p.in_flight === 'number' ? p.in_flight : null,
@@ -408,7 +409,7 @@ export function availabilityOf(a: Account): AvailabilityTier {
   if (a.poolUnknown) return 'unknown';
   if (a.refresh_risk?.needs_review || (a.refresh_risk?.until ?? 0) * 1000 > Date.now()) return 'riskPaused';
   if (a.is_expired) return 'expired';
-  if (a.cooling || timedHold) return 'cooling';
+  if (a.cache_guard_paused || a.cooling || timedHold) return 'cooling';
   // 判据用 success_count 而不是 last_success：后者是 Go 的 time.Time 配
   // omitempty，而 omitempty 对结构体类型**不生效**——从未成功过的账号会序列化成
   // "0001-01-01T00:00:00Z"，在 JS 里是**真值**，判空永远不命中（实测确认）。
@@ -608,6 +609,7 @@ export function availabilityLabelKey(tier: AvailabilityTier, a?: Account): strin
     case 'unknown':
       return 'accounts.badgeUnknown';
     case 'cooling':
+      if (a?.cache_guard_paused) return 'cacheGuard.paused';
       if (authCooling(a)) return 'accounts.badgeAuthCooling';
       // 降权与限流退避在上游同属 cooling（口径如此），但含义差很多：前者是
       // 「这个号连续失败已达阈值」，后者是「等一会儿就好」。分开说，用户才知道
@@ -630,6 +632,7 @@ export function availabilityTitleKey(tier: AvailabilityTier, a?: Account): strin
     case 'creditRestricted':
       return 'accounts.creditRestrictedTitle';
     case 'cooling':
+      if (a?.cache_guard_paused) return 'cacheGuard.recovery';
       return authCooling(a) ? 'accounts.badgeAuthCoolingTitle' : null;
     case 'unknown':
       return a?.poolSessionMismatch ? 'accounts.upstreamSessionMismatch' : 'accounts.badgeUnknownTitle';

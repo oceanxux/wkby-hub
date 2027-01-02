@@ -1296,6 +1296,11 @@ export default function KeysPage() {
                   )
                 ) : (
                   <>
+                    {exportTarget === 'ccswitch-codex' && issued && issued.boundRealm !== 'global' && (
+                      <p role="status" className="text-xs leading-relaxed text-amber-900 dark:text-amber-100">
+                        {t('keys.exportCodexCnHint')}
+                      </p>
+                    )}
                     <p className="text-xs text-muted-foreground">{t('keys.exportHint')}</p>
                     {exported ? (
                       <div className="flex min-w-0 flex-col items-start gap-2 rounded-xl bg-muted p-2 sm:flex-row">

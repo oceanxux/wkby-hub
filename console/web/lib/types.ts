@@ -17,12 +17,17 @@ export interface Account {
   /** 本面板记录的添加时间（Unix 秒）；旧账号/直接拷贝的文件可能未知。 */
   added_at?: number | null;
   refresh_risk?: RefreshRisk | null;
+  cache_guard_paused?: boolean;
   proxy?: string;
   /**
    * 手写权重（issue #187）：上游选号的**乘数**，默认 1；0 = 未设置（等价 1）。
    * 写在上游 auth 文件顶层 `weight` 里 —— 上游刷新 token 时会保留它。
    */
   weight?: number;
+  /** 账号路由优先级（账号路由编排）：默认 0，范围 -1000..1000；只在最高可用层内选号。 */
+  priority?: number;
+  /** 已确认上游为同一身份加载的优先级。 */
+  active_priority?: number;
   /** 仅该账号的转发余额下限。未配置或 0 时沿用全池策略。 */
   credit_reserve?: number;
   /** 上游已加载的值。旧上游或未入池的账号可能没有这项。 */
@@ -215,6 +220,12 @@ export interface CreditQueueStatus {
   plan: CreditQueuePlan;
   running: boolean;
   restoring: boolean;
+  progress?: {
+    group_id: number;
+    stage: 'status' | 'pacing' | 'balance' | 'write';
+    checked: number;
+    unknown: number;
+  };
   groups: Array<{
     id: number;
     name: string;
@@ -410,6 +421,27 @@ export interface ProxyProbe {
   hint?: string;
 }
 
+export interface ChatProxyState {
+  available?: boolean;
+  error?: string;
+  /** 运行期生效值：true = 生成请求直连（已含上游环境覆盖） */
+  inference_direct: boolean | null;
+  /** 面板开关语义：true = 生成请求走账号绑定 SOCKS5（inference_direct=false） */
+  chat_uses_socks: boolean | null;
+  /** 生效值来源：upstream = /status 运行期值；config = 仅配置文件值 */
+  effective_source?: 'upstream' | 'config' | null;
+  /** config.json 中写入的值（与 inference_direct 不一致时说明被环境变量覆盖） */
+  config_inference_direct?: boolean | null;
+  /** 面板本地分组的实际推理出口，可能受流量分类策略或环境变量影响。 */
+  local_inference_mode?: 'direct' | 'proxy' | 'inherit' | null;
+  reload_scheduled?: boolean;
+  reload_hint?: 'manual' | 'unknown';
+  pending_reload?: boolean;
+}
+
+/** 账号路由编排的网关策略（settings.account_routing）。 */
+export type {AccountRoutingConfig, AccountRoutingResponse} from './account-routing';
+
 export interface ProxySettings {
   http_proxy: string;
   update_proxy: string;
@@ -572,6 +604,12 @@ export type CatalogSourceKind = 'tencent' | 'upstream' | 'none';
 export interface ModelCatalog {
   models: CatalogModel[];
   source: CatalogSourceKind;
+  /** 腾讯的两个目录来源中有一路未返回可用条目。 */
+  partial?: boolean;
+  /** 含官方客户端内置的媒体模型或补全字段。 */
+  builtin_media?: boolean;
+  /** 服务端本次响应时仍需等待的秒数，手动拉取同样受限。 */
+  retry_after?: number;
   /** 来源的中文说明，直接用于界面标注 */
   source_label: string;
   /** 本次数据取自哪个账号（回退时为 workbuddy2api） */
@@ -820,6 +858,8 @@ export interface RequestLog {
   ts: number;
   /** 请求发生时日志记录的版本。旧接口未返回时不拿当前页面版本补填。 */
   realm?: 'cn' | 'global';
+  /** 入口协议，旧接口可能未提供。不能凭它推断具体客户端。 */
+  protocol?: 'chat' | 'responses' | 'anthropic' | 'image' | 'video' | null;
   key_id: number | null;
   key_name: string | null;
   ip: string;
@@ -852,6 +892,10 @@ export interface RequestLog {
    */
   cost: number | null;
   latency_ms: number;
+  /** 面板读到上游首个非空响应体片段时的延迟（毫秒）。0 有效，旧日志可能缺失。 */
+  first_byte_ms?: number | null;
+  /** 面板发出请求时使用的出口标签，不代表远端网关下一跳。 */
+  egress_route?: string | null;
   /**
    * 首字延迟（毫秒）：从发起上游请求到收到第一个含正文的 delta。
    * null = 未采集（非流式请求，或升级前的历史记录）。
@@ -861,13 +905,11 @@ export interface RequestLog {
   first_token_ms: number | null;
   /**
    * 首帧延迟（毫秒，issue #493）：从发起上游请求到收到第一个**带负载的
-   * `data:` 帧**。不区分 role / 推理 / 正文，与上游 TTFB 同口径。
+   * `data:` 帧**。不区分 role / 推理 / 正文，跳过保活注释等空帧。
    * null = 未采集（非流式请求、只有保活帧与 [DONE] 的空流、或升级前的旧记录）。
    *
-   * 与 first_token_ms 并存的原因：后者要等到首个含正文或推理的 delta，
-   * `effort=max` 推理阶段很长时两者能差上百秒。判断「建连/排队快慢」只能看
-   * 这一列，否则会把「模型想了多久」误读成「上游多久开始回话」。
-   * 注意 0 是合法值（同一秒内就回帧），判断缺失必须用 `!= null`。
+   * 首帧可能早于首个含正文或推理的 delta，也可能晚于首个响应体字节。
+   * 不足一毫秒时 0 也是合法值。
    */
   first_frame_ms: number | null;
   /**
@@ -1300,6 +1342,8 @@ export interface CreditBreakdown {
 /** 积分查询来源：实时查询 or 命中 60 秒缓存 */
 export interface CreditsMeta {
   credit_query_failed?: boolean;
+  /** 本次查账写入了收入流水。缓存命中时不重复通知。 */
+  income_recorded?: boolean;
   credit_breakdown?: CreditBreakdown;
   credit_checked_at?: number;
   account_revision?: string;

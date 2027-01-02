@@ -45,7 +45,11 @@ def _account_object(pairs: list[tuple[str, object]]) -> dict:
     obj = dict(pairs)
     if len(pairs) == len(obj):
         return obj
-    marked = _RepeatedKeys(obj)
+    # 按各键最后出现的位置排列，使旧文件里交错的 priority / Priority 也与 Go 读取顺序一致。
+    marked = _RepeatedKeys()
+    for key, value in pairs:
+        marked.pop(key, None)
+        marked[key] = value
     counts = Counter(key for key, _ in pairs)
     marked.repeated = {key for key, count in counts.items() if count > 1}
     return marked

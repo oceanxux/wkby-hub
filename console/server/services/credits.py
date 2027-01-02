@@ -51,6 +51,7 @@ class _CacheEntry(NamedTuple):
     breakdown: dict[str, float] | None = None
     revision: str = ''
     started: float = 0
+    checkin_through: int = 0
 
     def display(self) -> dict:
         if not self.ok or self.credits is None:
@@ -217,9 +218,10 @@ def cached_display(account: dict, directory: Path) -> dict:
     return {}
 
 
-def _covers_checkin(item: _CacheEntry, done: int) -> bool:
+def _covers_checkin(item: _CacheEntry, done: int, *, ledger_only: bool = False) -> bool:
     now = time.time()
-    return bool(item.ok and item.credits is not None and item.started >= done
+    cutoff = item.checkin_through if ledger_only else item.started
+    return bool(item.ok and item.credits is not None and cutoff >= done
                 and 0 <= now - item.at <= TTL_SECONDS
                 and all(isinstance(row, dict) and type(row.get('at')) is int and row['at'] > now
                         for row in item.expiries))
@@ -398,6 +400,24 @@ def _same_bill(row: dict, scope: str | None, ledger: str | None) -> bool:
     return row.get('billing_scope') in (scope, ledger or scope)
 
 
+def pending_checkin_balances(accounts: list[dict], directory: Path) -> dict[str, int]:
+    """整批回执只读一次本地快照。只认同一账单，缓存到期和重启后也不重复补查。"""
+    if not accounts:
+        return {}
+    snapshot, now = _load_snapshot(), int(time.time())
+    pending = {}
+    for account in accounts:
+        uid, done = account['uid'], account['checkin_at']
+        scope, ledger = _billing_scope(account, directory), ledger_scope(account, directory)
+        bill = next((b for b in _snapshot_bills(snapshot.get(uid)) if _same_bill(b, scope, ledger)), {})
+        cutoff = bill.get('checkin_through')
+        if type(cutoff) is not int:
+            cutoff = (_snapshot_time(bill) or 0) - 1
+        if not done <= cutoff <= now:
+            pending[uid] = done
+    return pending
+
+
 def _store_bills(snap: dict, uid: str, rows: list[dict]) -> None:
     if not rows:
         snap.pop(uid, None)
@@ -410,7 +430,7 @@ def _store_bills(snap: dict, uid: str, rows: list[dict]) -> None:
 def record_balance(uid: str, nickname: str, credits: int | float | None,
                    expiries: list[dict] | None = None, *, scope: str | None = None,
                    owner: str | None = None, ledger: str | None = None,
-                   previous_expiries: list[dict] | None = None) -> int | None:
+                   previous_expiries: list[dict] | None = None, checkin_through: int | None = None) -> int | None:
     """记录一次余额；写一条积分获取流水并返回本次入账额度。
 
     收入判据（issue #393）优先用**积分包出现**而不是余额净增：签到发 100、同一天
@@ -462,6 +482,8 @@ def record_balance(uid: str, nickname: str, credits: int | float | None,
     # 登记余额供只读查询和本地组展示，保留查账精度。收入流水仍沿用整数积分。
     entry = {'credits': credits if type(credits) is float else value,
              'at': now, 'observation_id': uuid.uuid4().hex}
+    if checkin_through is not None:
+        entry['checkin_through'] = checkin_through
     if scope:
         entry['billing_scope'] = scope
     if ledger and ledger != scope:
@@ -849,12 +871,12 @@ def _credit_identity(auth: dict) -> bytes:
     return hashlib.sha256(json.dumps(values).encode()).digest()
 
 
-def _file_state(filename: str, directory: str | Path | None) -> tuple[bytes, str] | None:
+def _file_state(filename: str, directory: str | Path | None, *, check_tasks: bool = False) -> tuple[bytes, str] | None:
     from . import renew, wb2api
     try:
         base = Path(directory or config.AUTH_DIR)
         raw = wb2api.read_account_file_any(filename, base)
-        if _billing_realm(raw) is None:
+        if _billing_realm(raw) is None or (check_tasks and raw.get('skip_tasks') is True):
             return None
         # 与续期共用新旧文件格式、版本和秒/毫秒的解析规则。
         auth = renew._account_payload(raw, base)
@@ -867,7 +889,7 @@ def _credit_session(auth: dict) -> str | None:
     filename = auth.get('_credit_file')
     if not filename:
         return ''  # 兼容不关联账号文件的内部调用
-    state = _file_state(filename, auth.get('_risk_auth_dir'))
+    state = _file_state(filename, auth.get('_risk_auth_dir'), check_tasks=bool(auth.get('_ledger_only')))
     return state[1] if state is not None and state[0] == _credit_identity(auth) else None
 
 
@@ -993,7 +1015,8 @@ async def _query_credits(
             skip = auth.get('_skip_credits') or (auth.get('_auto_credits') and _locally_expired(auth))
             hit = None if strict else cached_credits(uid, scope=scope, credential=credential)
             after = auth.get('_credit_after')
-            if hit is not None and (not after or _covers_checkin(_cache[uid][scope], after)):
+            if hit is not None and (not after or _covers_checkin(
+                    _cache[uid][scope], after, ledger_only=bool(auth.get('_ledger_only')))):
                 ok, credits, message, expiries = hit
                 # 旧 API 仍可读本组原有快照。不可用账号不附上新分类和核对时间。
                 if not skip:
@@ -1029,7 +1052,8 @@ async def _query_credits(
         breakdown: dict[str, float] = {}
         started = time.time()
         # 只同步默认目录真实查账的原始精度结果。严格核验不参与，缓存命中不会续期。
-        sync = session and not strict and owner == session_scope() and not _locally_expired(auth)
+        sync = (session and not strict and not auth.get('_ledger_only')
+                and owner == session_scope() and not _locally_expired(auth))
         observation = poolbalance.Observation(time.time_ns()) if sync else None
         ok, credits, message, expiries = await tencent.fetch_credits(
             dict(auth, _credit_timing=timing, _credit_projection=projection, _credit_breakdown=breakdown,
@@ -1108,17 +1132,23 @@ async def _query_credits(
                     else:
                         _cache.pop(uid, None)
                     return ok, credits, message, False, None, expiries
+                # 网关回执精确到秒。签到前发出的慢查询可能更晚返回；同秒也只有在
+                # 请求前已收到回执时，才能确认查到的是签到后的余额。
+                through = max(int(started) - 1, auth.get('_credit_after') or 0)
                 checks.published = _CacheEntry(now, ok, credits, message, expiries, owner, credential, version,
                                                breakdown or None, auth.get('_credit_revision', '') if session else '',
-                                               started)
+                                               started, through)
                 publish(checks.published)
                 entries[scope] = checks.published
                 _cache[uid] = entries
                 if record:
                     try:
-                        record_balance(uid, nickname, credits, expiries, scope=scope, owner=owner,
-                                       ledger=ledger_scope(auth, directory),
-                                       previous_expiries=projection.get('previous'))
+                        income = record_balance(uid, nickname, credits, expiries, scope=scope, owner=owner,
+                                                ledger=ledger_scope(auth, directory),
+                                                previous_expiries=projection.get('previous'), checkin_through=through)
+                        # 只通知发起本次查询的页面。命中缓存时不能再次触发收支图刷新。
+                        if income and isinstance(meta := auth.get('_credit_meta'), dict) and meta is not auth:
+                            meta['income_recorded'] = True
                     except Exception:  # noqa: BLE001
                         pass
         if ok and observation and observation.credits_e8 is not None:

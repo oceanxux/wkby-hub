@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .. import config, db, security
 from ..services import imagebudget, pricing
 from ..iputil import client_ip
-from ..services import autoupdate, gatewaycors, modelmap, reload, updater, wb2api
+from ..services import autoupdate, gatewaycors, modelmap, ratefallback, reload, updater, wb2api
 
 router = APIRouter(prefix='/api', tags=['settings'])
 
@@ -199,6 +199,46 @@ def save_model_map(body: dict[str, str], user: dict = Depends(security.require_a
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     db.set_setting('model_map', clean)
+    return clean
+
+
+# ── 限流自动回退（6004 / model_cooling）────────────────────
+@router.get('/settings/rate-fallback')
+def get_rate_fallback(user: dict = Depends(security.current_user)) -> dict:
+    return ratefallback.load_map()
+
+
+@router.get('/settings/rate-fallback/status')
+def rate_fallback_status(user: dict = Depends(security.current_user)) -> dict:
+    """配置异常时不能以空表覆盖已有规则。"""
+    try:
+        state = ratefallback.configuration()
+        return {**state, 'revision': ratefallback.revision(state)}
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=503, detail='无法读取限流回退配置，请检查配置后重试') from exc
+
+
+@router.post('/settings/rate-fallback')
+def save_rate_fallback(body: dict[str, str], user: dict = Depends(security.require_admin),
+                       request: Request = None) -> dict:
+    """保存限流回退规则（原模型 → 备用模型）。"""
+    try:
+        clean = ratefallback.validate(body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not ratefallback.enabled():
+        raise HTTPException(status_code=409, detail='部署端已关闭备用模型')
+    expected = request.headers.get('if-match') if request else None
+    if expected is not None:
+        try:
+            ratefallback.save_if_current(clean, expected)
+        except ratefallback.RulesChanged as exc:
+            raise HTTPException(status_code=412, detail='备用模型规则已经变更，请刷新后重新确认') from exc
+        except (ValueError, RecursionError) as exc:
+            raise HTTPException(status_code=503, detail='无法读取已有规则，请检查配置') from exc
+    else:
+        db.set_setting(ratefallback.SETTING_KEY, clean)
+    security.audit(user, 'update_rate_fallback', detail=f'规则条数={len(clean)}')
     return clean
 
 # ── 计费价目（issue #380）────────────────────────────────

@@ -27,7 +27,7 @@ import httpx
 
 from .. import config
 from ..logsafe import redact_log_text
-from . import checkinstatus, resourcesummary, spendbalance, spendguard, streamdecode, upstreamerrors
+from . import cacheguard, checkinstatus, resourcesummary, spendbalance, spendguard, streamdecode, upstreamerrors
 from .realm import (
     CN,
     GLOBAL,
@@ -52,6 +52,7 @@ from .realm import (
 from .creditreserve import load_account_json, sync_credential_aliases, validate_credit_reserve
 from .errtext import err_text
 from .filelock import account_mutation_lock, file_lock
+
 
 class AccountExistsError(ValueError):
     """Raised when an import attempts to replace an existing account without consent."""
@@ -218,35 +219,64 @@ async def _risk_checked_client(client, auth: dict):
     directory = auth['_risk_auth_dir']
     # 分组账号池的账号不在上游实例里，查 /status 会把默认池数据带进来；
     # 这类调用方标记 _risk_cached，只读本端风险表。
-    paused = (accountrisk.paused_cached(uid, directory)
-              if auth.get('_risk_cached') else await accountrisk.paused(uid, directory))
-    if paused:
-        raise RuntimeError('账号已保护性暂停，未向腾讯发送请求；请先检查账号预警')
-    if routable_realm(auth) is None:
-        raise RuntimeError(upstreamerrors.AUTH_MESSAGES['auth_realm_unavailable'])
+    try:
+        paused = (accountrisk.paused_cached(uid, directory)
+                  if auth.get('_risk_cached') else await accountrisk.paused(uid, directory))
+        if paused:
+            raise RuntimeError('账号已保护性暂停，未向腾讯发送请求；请先检查账号预警')
+        if routable_realm(auth) is None:
+            raise RuntimeError(upstreamerrors.AUTH_MESSAGES['auth_realm_unavailable'])
+    except BaseException:
+        # 尚未进入客户端上下文，要归还连接池借用，不让清理失败覆盖保护性拒绝。
+        from . import egress
+        await egress._close_client(client)
+        raise
     async with client as active:
         yield active
 
 
 def _account_http_client(auth: dict, *, lane: str = ''):
-    """账号出站客户端（按账号线路选代理）。
+    """账号出站客户端（登录 / 刷新令牌 / 签到 / 积分 / 任务等账号类流量）。
 
     `lane` 透传给 `config.http_client`，把客户端**按用途分池**（issue #161）：
     批量任务（刷积分/签到/刷新令牌）与交互操作（单号测活）各有各的连接预算，
     否则批量把池占满时，用户手点的那次测活会一直排队到 PoolTimeout。
+
+    账号类流量的出口由 `services.egress` 决定：默认（inherit）与历史完全一致
+    （绑定线路→代理池→全局→直连）；`WB_ROUTING_ACCOUNT_MODE=direct` 可让账号
+    流量独立直连，`=proxy` 则强制走代理。代理失败时默认 fail-closed，不静默
+    直连泄漏真实出口；显式配置 `account_failover=pool|direct` 才自动切换。
     """
     if routable_realm(auth) is None:
         raise RuntimeError(upstreamerrors.AUTH_MESSAGES['auth_realm_unavailable'])
-    proxy = config.account_proxy(auth)
-    # lane 只在**非空**时才传：既有调用点（签到/积分/刷新…）的调用形态保持
-    # `http_client(15, connect=5)` 一字不差 —— 那些路径的 mock 断言就是这么写的，
-    # 多传一个空 lane 会把它们全打红，而语义上「默认车道」本来就不该有痕迹。
-    extra = {'lane': lane} if lane else {}
-    if proxy is None:
-        client = config.http_client(config.TENCENT_TIMEOUT, connect=5, **extra)
-    else:
-        client = config.http_client(config.TENCENT_TIMEOUT, connect=5, proxy=proxy, **extra)
+    from . import accountrisk, egress
+    client = egress.open_client(auth, 'account', timeout=config.TENCENT_TIMEOUT,
+                                connect=5, lane=lane)
+
+    def check_before_send() -> None:
+        # 在限流排队或切换出口期间，原账号可能已暂停、改绑、换号或停用地区。
+        if routable_realm(auth) is None:
+            raise RuntimeError(upstreamerrors.AUTH_MESSAGES['auth_realm_unavailable'])
+        if '_risk_auth_dir' in auth and accountrisk.paused_cached(
+                str(auth.get('uid') or ''), auth['_risk_auth_dir']):
+            raise RuntimeError('账号已保护性暂停，未向腾讯发送请求；请先检查账号预警')
+        if problem := _refresh_source_problem(auth):
+            raise RuntimeError(f'{problem}，未发送刷新请求')
+
+    client.before_request = check_before_send
     return _risk_checked_client(client, auth) if '_risk_auth_dir' in auth else client
+
+
+def _request_error(exc: Exception) -> str:
+    """出站错误的原文可能含认证头和代理回显，只保留类型或固定提示。"""
+    from . import egress
+    if isinstance(exc, httpx.PoolTimeout):
+        return err_text(exc)
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+        return f'请求超时（{type(exc).__name__}）'
+    if isinstance(exc, egress.EgressError):
+        return egress._safe_error(exc)
+    return type(exc).__name__
 
 
 def _login_net_hint(proxy_name: str, exc: Exception) -> str:
@@ -262,7 +292,7 @@ def _login_net_hint(proxy_name: str, exc: Exception) -> str:
     detail = type(exc).__name__
     if proxy_name:
         return (
-            f'线路「{proxy_name}」连不上腾讯登录接口：{detail}。'
+            f'线路「{config.safe_route_name(proxy_name)}」连不上腾讯登录接口：{detail}。'
             '常见原因：这条线路访问不了国内域名、需要额外认证、或已经失效 —— '
             '换一条线路，或先在弹窗里关掉它再试'
         )
@@ -408,6 +438,7 @@ async def start_login(realm: Realm = CN, proxy_name: str = '', *, route: dict | 
     # 重登只沿用原账号已有的线路参数，不能把其他账号或凭证带进发码状态。
     route = {k: str((route or {}).get(k) or '') for k in ('uid', 'nickname', 'proxy_session') if (route or {}).get(k)}
     route['proxy'] = proxy_name
+    route['realm'] = realm
     try:
         async with _account_http_client(route) as client:
             resp = await client.post(
@@ -942,6 +973,15 @@ def write_auth_file(account: dict, auth_dir: Path | None = None,
         if skip_tasks is True:
             payload['skip_tasks'] = True
 
+        # 账号路由优先级：文件没提就沿用旧值，显式 0 → 不写该键（清除，默认层）。
+        wb2api._priority_key(old, writing=True)
+        if 'priority' in account:
+            priority = wb2api._validate_priority(account['priority'])
+            if priority:
+                payload['priority'] = priority
+        elif (existing_priority := wb2api._priority_of(old)):
+            payload['priority'] = existing_priority
+
         # 重登或覆盖导入省略该键时沿用旧值。仅显式整数 0 可以清除。
         reserve = validate_credit_reserve(account.get('credit_reserve', old.get('credit_reserve', 0)))
         if reserve:
@@ -1412,7 +1452,7 @@ async def compensation_status(access_token: str | dict,
             return False, {}, '查询返回结构无法识别'
         return True, data, '已查询'
     except Exception as exc:  # noqa: BLE001
-        return False, {}, f'查询异常: {err_text(exc)}'
+        return False, {}, f'查询异常: {_request_error(exc)}'
 
 
 async def claim_compensation(access_token: str | dict,
@@ -1454,7 +1494,7 @@ async def claim_compensation(access_token: str | dict,
         # 业务错误：**不是**故障（HTTP 多半还是 200，只是信封里的 code != 0）
         return 'nothing', 0, f'无可领补偿（code={code}）'
     except Exception as exc:  # noqa: BLE001
-        return 'failed', 0, f'领取异常: {err_text(exc)}'
+        return 'failed', 0, f'领取异常: {_request_error(exc)}'
 
 
 def compensation_already_claimed(data: object) -> bool:
@@ -1814,15 +1854,12 @@ async def fetch_models(
     `generation_kind`。默认仍只返回聊天模型，避免聊天模型选择器列出无法按
     chat 协议调用的条目；模型中心需要完整目录，因此会显式开启。
 
-    `notes` 传了列表时，往里追加「没让整次取数失败、但结果不完整」的说明
-    （目前只有一种：`/v3/config` 那一路没取到）。
+    `notes` 传了列表时，往里追加缺失的来源及原因，供模型中心诊断。
     `on_failure` 供独立账号池立即记录任一路的拒绝或等待，即使另一路仍能返回模型。
     仅传归一化状态、拒绝原因枚举和校验后的秒数，绝不传原始响应。
 
-    为什么要管理端自己拉、而不是用上游的 /v1/models：上游把腾讯返回的
-    `name`（显示名）和 `reasoning.supportedEfforts`（推理档位）**丢掉了**，
-    只暴露 id / context_length / max_output_tokens。要做「模型中心」这类
-    带显示名与能力的展示，只能照上游约定直连腾讯接口（同一路径、同一信封）。
+    管理端直连可拿到两路各自的模型信息和失败原因。网关的 /v1/models
+    会合并两路结果，旧版本还会省略显示名、推理档位等字段。
 
     **模型目录是两级取数**（照官方客户端，上游 2026-09-15 commit 0adc345 修的同
     一件事）：企业端点（国内 `/console/...`、国际 `/v2/...` → `/console/...`）**加上**
@@ -1862,6 +1899,7 @@ async def fetch_models(
         else ['/console/enterprises/personal/models']
     )
 
+    from . import egress
     denied = False
 
     async def _probe(paths: list[str], *,
@@ -1906,14 +1944,18 @@ async def fetch_models(
                             on_failure(status, signal, wait)
                         return None, upstreamerrors.AUTH_MESSAGES.get(signal, f'code={business}')
             return None, f'code={last_code}'
-        except (httpx.ReadError, httpx.RemoteProtocolError):
-            # 读到一半的响应无法判定账号状态，不能自动换号重发。
+        except (httpx.ReadError, httpx.ReadTimeout, httpx.WriteError, httpx.WriteTimeout,
+                httpx.RemoteProtocolError, httpx.DecodingError, httpx.ProxyError,
+                httpx.HTTPStatusError, TimeoutError, ConnectionResetError, BrokenPipeError,
+                egress.EgressError):
+            # 代理拒绝或请求可能已经到达上游，不能自动换号重发。
             denied = True
             if on_failure:
                 on_failure(502, 'auth_gateway_unavailable', None)
             return None, upstreamerrors.AUTH_MESSAGES['auth_gateway_unavailable']
-        except Exception as exc:  # noqa: BLE001
-            return None, f'异常: {err_text(exc)}'
+        except Exception:  # noqa: BLE001
+            # notes 会展示在模型中心。异常原文可能含账号线路、地址或认证头。
+            return None, '连接失败，请检查网络和账号线路'
 
     # 两路并发：串行会把模型中心的等待时间翻倍，而两路互不依赖。
     ent_res, v3_res = await asyncio.gather(
@@ -1922,23 +1964,20 @@ async def fetch_models(
     )
     ent_data, ent_err = ent_res
     v3_data, v3_err = v3_res
-    if ent_data is None and v3_data is None:
-        return False, f'模型接口返回 {ent_err}（/v3/config 亦失败：{v3_err}）'
-    if ent_data is None and notes is not None:
-        notes.append('企业模型目录未取到，本次仅显示 /v3/config 的模型')
-    if v3_data is None and ent_data is not None and notes is not None:
-        # 两路只要有一路成功就算成功，但这种「成功」是残缺的：生图 / 视频模型只在
-        # /v3/config 的全量目录里。不说一声，界面上的表现就是「没有生图 / 视频模型」，
-        # 看不出其实是这一路没取到。
-        notes.append(f'/v3/config 未取到（{v3_err}），本次只有企业端点的对话菜单，'
-                     '生图 / 视频模型可能缺失')
-
     # 各自解析成「id → 条目」再合并。解析函数与 order 分离，是为了让合并
     # 能按「主路原序在前、补缺项在后」输出，而不是依赖字典的插入序。
     ent_items, ent_order = _parse_model_payload(
         ent_data, realm, include_generation=include_generation)
     v3_items, v3_order = _parse_model_payload(
         v3_data, realm, include_generation=include_generation)
+    # 成功信封也可能是 models:null 或空数组。只剩一路时不能拿它裁掉另一路的模型。
+    if notes is not None:
+        if not ent_items:
+            notes.append(f'企业模型目录未取到 · {ent_err or "无可用条目"}')
+        if not v3_items:
+            notes.append(f'/v3/config 未取到 · {v3_err or "无可用条目"}')
+    if ent_data is None and v3_data is None:
+        return False, f'模型接口返回 {ent_err}（/v3/config 亦失败：{v3_err}）'
     if not ent_items and not v3_items:
         return False, '模型接口未返回任何可用模型'
 
@@ -2009,7 +2048,8 @@ def _parse_model_payload(
         items: dict[str, dict] = {}
         order: list[str] = []
         for raw in data:
-            mid = str(raw).strip()
+            # 只有字符串是模型名。不能把 null、数字或错误对象变成可选模型。
+            mid = raw.strip() if isinstance(raw, str) else ''
             if mid and mid not in items:
                 items[mid] = {'id': mid}
                 order.append(mid)
@@ -2061,6 +2101,15 @@ def _parse_model_payload(
     return items, order
 
 
+def model_token_limit(value: object) -> int:
+    """两个目录来源都允许整数字符串，异常上限按未知处理。"""
+    if type(value) in (int, str) or isinstance(value, float) and value.is_integer():
+        n = _as_int(value)
+        if 0 < n < 2**53:
+            return n
+    return 0
+
+
 def _model_entry(m: dict, realm: Realm) -> dict | None:
     """把腾讯模型对象解析成管理端统一的条目；没有 id 时返回 None。"""
     if not isinstance(m, dict) or not isinstance(m.get('id'), str) or not m['id'].strip():
@@ -2070,22 +2119,15 @@ def _model_entry(m: dict, realm: Realm) -> dict | None:
         # 目录里的对象和列表不可直接字符串化后交给 API 调用方。
         return str(value).strip() if type(value) in (str, int, float) else ''
 
-    def token_limit(value: object) -> int:
-        if type(value) in (int, str) or isinstance(value, float) and value.is_integer():
-            n = _as_int(value)
-            if 0 < n < 2**53:
-                return n
-        return 0
-
     reasoning = m.get('reasoning') if isinstance(m.get('reasoning'), dict) else {}
     efforts = reasoning.get('supportedEfforts')
     mid = m['id'].strip()
-    output_tokens = token_limit(m.get('maxOutputTokens'))
+    output_tokens = model_token_limit(m.get('maxOutputTokens'))
     tags = [t for t in m['tags'] if isinstance(t, str) and t] if isinstance(m.get('tags'), list) else []
     return {
         'id': mid,
         'name': text_field(m.get('name')),
-        'context_length': token_limit(m.get('maxInputTokens')),
+        'context_length': model_token_limit(m.get('maxInputTokens')),
         'max_output_tokens': output_tokens,
         'disabled': bool(m.get('disabled')),
         'efforts': ([x.strip() for x in efforts if isinstance(x, str) and x.strip()]
@@ -2816,20 +2858,14 @@ async def probe_account(auth: dict, model: str = DEFAULT_PROBE_MODEL, *,
                     return await _probe_stream(resp, model, started, wait_info)
         return False, '所有候选路径均不可用'
     except Exception as exc:  # noqa: BLE001
-        return False, f'请求异常: {err_text(exc)}'
+        return False, f'请求异常: {_request_error(exc)}'
     finally:
         guard.release()
 
 
 
 def _retry_disabled(raw: str) -> bool:
-    """只信任错误信封中的布尔值，忽略响应正文、元数据和字符串形式的同名字段。"""
-    try:
-        body = json.loads(raw)
-    except (TypeError, ValueError, RecursionError):
-        return False
-    policy = body.get('retry_policy') if isinstance(body, dict) else None
-    return isinstance(policy, dict) and policy.get('retry') is False
+    return upstreamerrors.retry_disabled(raw)
 
 
 def _dispatch_auth_signal(status: int, raw: str, headers, code: object) -> str:
@@ -2860,6 +2896,9 @@ def _dispatch_rejection(response) -> tuple[int, str, str, int | None] | None:
             raw = ''
     if 300 <= status < 400:
         return status, str(status), 'auth_gateway_unavailable', upstreamerrors.retry_seconds(headers)
+    if status == 407:
+        # 代理要求认证并不代表账号异常，也不能换路径或换号重发。
+        return 502, '407', 'auth_gateway_unavailable', upstreamerrors.retry_seconds(headers)
     code, message = _parse_error_body(raw, status)
     signal = _dispatch_auth_signal(status, raw, headers, code)
     key = str(code).strip()
@@ -3170,7 +3209,7 @@ async def registration_status(auth: dict) -> tuple[bool, str]:
             return False, _NEEDS_REGION_MSG
         return False, f'注册状态未知 code={code}'
     except Exception as exc:  # noqa: BLE001
-        return False, f'查询注册状态异常: {err_text(exc)}'
+        return False, f'查询注册状态异常: {_request_error(exc)}'
 
 
 async def detect_region(auth: dict) -> tuple[bool, str, str]:
@@ -3215,7 +3254,7 @@ async def detect_region(auth: dict) -> tuple[bool, str, str]:
             )
         return True, ios2, f'检测到地区 {ios2}'
     except Exception as exc:  # noqa: BLE001
-        return False, '', f'检测地区异常: {err_text(exc)}'
+        return False, '', f'检测地区异常: {_request_error(exc)}'
 
 
 async def submit_region(auth: dict, region_code: str) -> tuple[bool, str]:
@@ -3267,7 +3306,7 @@ async def submit_region(auth: dict, region_code: str) -> tuple[bool, str]:
             return True, f'地区已提交（{code_upper}）'
         return False, f'提交地区失败 code={code}'
     except Exception as exc:  # noqa: BLE001
-        return False, f'提交地区异常: {err_text(exc)}'
+        return False, f'提交地区异常: {_request_error(exc)}'
 
 
 async def _region_fields(ios2: str, auth: dict | None = None) -> tuple[str, str, str]:
@@ -3340,7 +3379,7 @@ async def claim_trial(auth: dict) -> tuple[bool, str]:
             return True, 'trial 此前已领取（幂等）'
         return False, f'领取 trial 失败 code={code}'
     except Exception as exc:  # noqa: BLE001
-        return False, f'领取 trial 异常: {err_text(exc)}'
+        return False, f'领取 trial 异常: {_request_error(exc)}'
 
 
 async def init_global_account(
@@ -3576,6 +3615,7 @@ def build_chat_headers_for_account(
 def aggregate_chat_sse(
     raw_sse: bytes,
     fallback_model: str = '',
+    *, cache_observation: cacheguard.Observation | None = None,
 ) -> tuple[dict | None, dict | None]:
     """将腾讯对话接口返回的 SSE 字节流聚合为标准 OpenAI 非流式 `chat.completion` 对象。
 
@@ -3629,6 +3669,8 @@ def aggregate_chat_sse(
             created = event['created']
         if isinstance(event.get('model'), str) and event['model']:
             model = event['model']
+        if cache_observation:
+            cache_observation.frame(event)
         if isinstance(event.get('usage'), dict):
             usage.update(event['usage'])
 
@@ -3692,6 +3734,8 @@ def aggregate_chat_sse(
     if valid_frames == 0:
         return None, {'code': 'empty_stream', 'message': '上游流为空（未收到有效数据帧）', 'raw': text[:500]}
 
+    if cache_observation:
+        cache_observation.complete(events.done)
     message: dict = {
         'role': 'assistant',
         'content': ''.join(content_parts) if content_parts or not tool_by_idx else None,

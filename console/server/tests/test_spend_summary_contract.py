@@ -140,8 +140,6 @@ class VerifiedSummaryContractTests(unittest.TestCase):
             {'Name': '   '}, {'Name': 'a\x7fb'}, {'Success': False}, {'Status': False},
             {'TotalCount': True}, {'TotalCount': '1'}, {'TotalCount': 2**63}, {'CapacityUnit': 'point'},
             {'OriginUnit': 'points'}, {'HasMore': False}, {'TotalCredits': 10}, {'PackageCode': 'bonus'},
-            {'CycleFrozenCapacity': True}, {'CycleUsedCapacity': -0.0}, {'CycleTotalCapacity': '1e1'},
-            {'CycleRemainCapacity': '9.999999999'}, {'CycleRemainCapacity': '9.99999999'},
             {'CycleRemainCapacity': '9.99999999', 'CycleFrozenCapacity': '0.00000001'},
         ):
             data = _summary()
@@ -151,11 +149,38 @@ class VerifiedSummaryContractTests(unittest.TestCase):
         for key in ('Kind', 'CapacityUnit', 'CycleTotalCapacity', 'CycleUsedCapacity', 'CycleRemainCapacity'):
             data = _summary()
             del data['CreditGroups'][0][key]
-            self.assert_rejected(data, 'group_mismatch')
+            self.assert_rejected(data, 'amount' if key.startswith('Cycle') else 'group_mismatch')
         for fields in ({'UID': 'another'}, {'TenantId': 'other'}, {'EnterpriseId': 'x'}):
             data = _summary()
             data['CreditGroups'][0].update(fields)
             self.assert_rejected(data, 'identity')
+
+    def test_group_amount_diagnostics_are_distinct_from_group_totals(self):
+        for fields in (
+            {'CycleFrozenCapacity': True}, {'CycleUsedCapacity': -0.0}, {'CycleTotalCapacity': '1e1'},
+            {'CycleRemainCapacity': '9.999999999'}, {'CycleRemainCapacity': '9.99999999'},
+            {'CycleUsedCapacity': '0.0000000000000001'}, {'CycleUsedCapacity': '0.000000001'},
+        ):
+            data = _summary()
+            data['CreditGroups'][0].update(fields)
+            with self.subTest(fields=fields):
+                self.assert_rejected(data, 'amount')
+        self.assert_rejected(_summary(CreditGroups=[{'UsedCredits': 'not-an-amount'}]), 'amount')
+
+    def test_personal_used_capacity_allows_only_verifiable_subprecision_residue(self):
+        for used in ('745.379999939999999999999999999999999998', '745.379999940000000000000000000000000002'):
+            package = _cycle('775', used, '29.62000006', PackageCode='trial')
+            bill = {'Packages': [package], 'CreditGroups': [_cycle(775, used, '29.62000006', Kind='benefit')]}
+            for numeric in (False, True):
+                with self.subTest(used=used, numeric=numeric):
+                    body = json.dumps({'code': 0, 'data': bill})
+                    if numeric:
+                        body = body.replace(json.dumps(used), used)
+                    response = httpx.Response(200, text=body)
+                    self.assertEqual(spendbalance.read_balance(response, uid='u'), 29.62000006)
+                    self.assertEqual(spendbalance.summary_breakdown(response, uid='u'), {
+                        'general': 29.62000006, 'benefit': 29.62000006, 'frozen': 0,
+                    })
 
     def test_group_may_omit_only_optional_information(self):
         group = _cycle(160, '50.18999999', '109.81000001', Kind='benefit', Uid='u')

@@ -317,7 +317,10 @@ const publicCodes = new Set([
 
 export function requestLogDiagnosis(row: RequestLog) {
   const signals = errorSignals(row.status, row.error ?? '');
-  const hint = hintFor(row.status, signals);
+  const baseHint = hintFor(row.status, signals);
+  // #662 经代理转发时，User-Agent 可能只标识代理。仅在已确认渠道拒绝后补充兼容性说明。
+  const hint = baseHint === 'logs.hintChannel' && row.realm === 'cn'
+    && (row.protocol === 'responses' || row.channel === 'codex') ? 'logs.hintChannelCodexCn' : baseHint;
   const codes = Array.from(signals.codes).filter(code => publicCodes.has(code));
   const reason = hint === 'logs.hintModelBusy' ? 'model_busy'
     : signals.reason === 'unavailable' || poolHint(signals.reason) !== 'logs.hintPool' ? signals.reason : undefined;

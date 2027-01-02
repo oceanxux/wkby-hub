@@ -3,6 +3,9 @@ import {BASE_PATH} from './base-path';
 import {t, tp} from './i18n';
 import type {Realm} from './realm-context';
 import type {
+  AccountPriorityItem, AccountPriorityResult, AccountRoutingConfig, AccountRoutingIdentity, AccountRoutingResponse,
+} from './account-routing';
+import type {
   Account,
   AccountsResponse,
   RefreshPlan,
@@ -28,6 +31,7 @@ import type {
   ProxyRouteReload,
   ProxyRouteList,
   ProxySettings,
+  ChatProxyState,
   CreatedApiToken,
   CreatedRedPacket,
   CreditExpiry,
@@ -358,6 +362,21 @@ export interface CheckinStatus {
   today_checked_in: boolean | null;
 }
 
+// 反向代理可能用 HTTP 200 返回空页或登录页。四个端点共用同一份快照，
+// 结构不符时保留上次结果，不能继续显示加载中或误报保存成功。
+function checkedQueueStatus(status: CreditQueueStatus) {
+  const plan = status?.plan;
+  if (typeof plan?.enabled !== 'boolean' || typeof plan.revision !== 'string'
+      || ![plan.slots, plan.threshold, plan.interval_minutes].every(Number.isSafeInteger)
+      || typeof status.running !== 'boolean' || typeof status.restoring !== 'boolean'
+      || !Array.isArray(status.groups) || !status.groups.every(g =>
+        Number.isSafeInteger(g?.id) && (g.id === 0 || typeof g.name === 'string')
+        && [g.managed, g.pending, g.exempt].every(n => Number.isSafeInteger(n) && n >= 0))) {
+    throw new Error(t('creditQueue.unconfirmed'));
+  }
+  return status;
+}
+
 export const accountApi = {
   proxies: () => get<{routes: string[]; default: string; regions?: Record<string, string>}>('/api/proxies?regions=true'),
   /** 上游「账号管理接口」（admin.enabled）开关状态；供解禁队列判断能否真的解封。
@@ -373,9 +392,17 @@ export const accountApi = {
    * 写的是上游 auth 文件顶层 `weight`（不是本端库）：选号发生在上游，它必须能读到。
    * 后端会顺带请求重载上游 —— 权重和线路一样是**加载时**解析进内存的。
    */
-  setWeight: (filename: string, weight: number, upstreamId?: number | null) =>
-    put<{ok: boolean; weight: number; reload_triggered: boolean}>(
-      `/api/accounts/${encodeURIComponent(filename)}/weight` + groupQs(upstreamId), {weight}),
+  setWeight: (filename: string, weight: number, upstreamId?: number | null, expected?: AccountRoutingIdentity, reload?: boolean) =>
+    put<{ok: boolean; file: string; weight: number; reload_triggered: boolean}>(
+      `/api/accounts/${encodeURIComponent(filename)}/weight` + groupQs(upstreamId), {weight, ...expected, reload}),
+  setPriority: (filename: string, priority: number, upstreamId?: number | null) =>
+    put<{ok: boolean; file: string; priority: number; reload_triggered: boolean}>(
+      `/api/accounts/${encodeURIComponent(filename)}/priority` + groupQs(upstreamId), {priority}),
+  savePriorities: (items: AccountPriorityItem[], upstreamId?: number | null) =>
+    put<AccountPriorityResult>('/api/accounts/priorities', {items, upstream_id: upstreamId ?? undefined}),
+  routingConfig: () => get<AccountRoutingResponse>('/api/accounts/routing'),
+  saveRoutingConfig: ({strategy, affinity, affinity_ttl_seconds, failover}: Partial<AccountRoutingConfig>) =>
+    put<AccountRoutingResponse>('/api/accounts/routing', {strategy, affinity, affinity_ttl_seconds, failover}),
   setCreditReserve: (file: string, points: number, upstreamId?: number | null, expectedUid?: string) =>
     put<{ok: boolean; file: string; credit_reserve: number; changed?: boolean; reload_triggered?: boolean}>(
       `/api/accounts/${encodeURIComponent(file)}/credit-reserve` + groupQs(upstreamId),
@@ -495,10 +522,10 @@ export const accountApi = {
       `/api/accounts/${encodeURIComponent(file)}/move${groupQs(upstreamId)}`,
       {to_upstream_id: toUpstreamId}),
   /** 上游状态位和改名停用对自动任务的影响不同，以服务端的实际操作为准。 */
-  setDisabled: (file: string, disabled: boolean, upstreamId?: number | null) =>
+  setDisabled: (file: string, disabled: boolean, upstreamId?: number | null, expected?: AccountRoutingIdentity) =>
     post<{ok: boolean; file: string; disabled: boolean; changed: boolean; via?: 'manual_disabled' | 'rename';
           reload_triggered: boolean; message: string}>(
-      `/api/accounts/${encodeURIComponent(file)}/disabled${groupQs(upstreamId)}`, {disabled}),
+      `/api/accounts/${encodeURIComponent(file)}/disabled${groupQs(upstreamId)}`, {disabled, ...expected}),
   /**
    * 批量临时停用 / 启用账号（issue #553）。
    *
@@ -695,11 +722,13 @@ export const accountApi = {
     last_run: number; next_run: number | null;
   }>('/api/accounts/refresh-plan/run'),
   /** 额度排队。手动执行和恢复均提交后台处理，完成情况看下次状态。 */
-  creditQueue: () => get<CreditQueueStatus>('/api/accounts/credit-queue'),
+  // 查的是本地运行快照，不等待后台查分。慢连接超时后交由下次心跳重试。
+  creditQueue: async (signal?: AbortSignal) =>
+    checkedQueueStatus((await http.get<CreditQueueStatus>('/api/accounts/credit-queue', {signal, timeout: 12000})).data),
   saveCreditQueue: (plan: CreditQueuePlan) =>
-    put<CreditQueueStatus>('/api/accounts/credit-queue', plan),
-  runCreditQueue: () => post<CreditQueueStatus>('/api/accounts/credit-queue/run'),
-  restoreCreditQueue: () => post<CreditQueueStatus>('/api/accounts/credit-queue/restore'),
+    put<CreditQueueStatus>('/api/accounts/credit-queue', plan).then(checkedQueueStatus),
+  runCreditQueue: () => post<CreditQueueStatus>('/api/accounts/credit-queue/run').then(checkedQueueStatus),
+  restoreCreditQueue: () => post<CreditQueueStatus>('/api/accounts/credit-queue/restore').then(checkedQueueStatus),
   /** 每日任务计划（签到 / 领奖 / 做任务，到点自动跑） */
   dailyPlan: () => get<DailyPlan>('/api/accounts/daily-plan'),
   saveDailyPlan: (plan: DailyPlan) =>
@@ -1156,7 +1185,18 @@ export const proxyApi = {
                            global_proxy_enabled?: boolean}) =>
     put<ProxySettings>('/api/settings/proxy', body),
   probeGlobal: () => post<ProxyProbe>('/api/settings/proxy/probe', {}),
+  /** 聊天（生成）请求是否走账号绑定 SOCKS5（全局 upstream.inference_direct）。 */
+  chatProxy: () => get<ChatProxyState>('/api/settings/chat-proxy'),
+  saveChatProxy: (chatUsesSocks: boolean) =>
+    put<ChatProxyState>('/api/settings/chat-proxy', {chat_uses_socks: chatUsesSocks}),
 };
+
+export interface RateFallbackStatus {
+  revision?: string;
+  rules: Record<string, string>;
+  enabled: boolean;
+  source: 'environment' | 'database' | 'default';
+}
 
 export const settingsApi = {
   upstream: () => get<UpstreamConfig>('/api/settings/upstream'),
@@ -1178,6 +1218,10 @@ export const settingsApi = {
   modelMap: () => get<Record<string, string>>('/api/settings/model-map'),
   saveModelMap: (body: Record<string, string>) =>
     post<Record<string, string>>('/api/settings/model-map', body),
+  rateFallbackStatus: () => get<RateFallbackStatus>('/api/settings/rate-fallback/status'),
+  saveRateFallback: (body: Record<string, string>, revision?: string) =>
+    post<Record<string, string>>('/api/settings/rate-fallback', body,
+      revision ? {headers: {'If-Match': '"' + revision + '"'}} : undefined),
   users: () => get<UserItem[]>('/api/users'),
   /** 管理端审计日志（登录/改密码/增删用户等，仅管理员可读） */
   auditLogs: (limit = 200) => get<AuditLogPage>('/api/audit-logs', {limit}),

@@ -407,6 +407,94 @@ class GatewayErrorContractHTTPTest(unittest.TestCase):
         self.assertEqual(r.status_code, 429)
         self.assertGreater(int(r.headers['retry-after']), 7000)
 
+    def test_fallback_one_reply_one_record_per_protocol_and_key(self) -> None:
+        """覆盖三个真实入口、流式与普通返回。只替换到网关的网络传输。"""
+        import httpx
+        from server import config, db, keysvc
+        from server.services import ratefallback
+
+        original = 'cn:glm-5.3-flash'
+        alternate = 'cn:glm-5.3'
+        limited = keysvc.create_key(name='fallback-restricted', models=[original])['key']
+        db.set_setting(ratefallback.SETTING_KEY, {original: alternate, alternate: 'cn:other'})
+        self.addCleanup(db.execute, 'DELETE FROM settings WHERE key=?', (ratefallback.SETTING_KEY,))
+        seen = []
+        replies = []
+
+        async def send(req):
+            seen.append(json.loads(req.content)['model'])
+            if len(seen) == 1:
+                return httpx.Response(429, json={'error': {
+                    'type': 'api_error', 'code': 'rate_limit_exceeded',
+                    'message': '{"code":"6004","msg":"model rate limit"}',
+                }})
+            chunk = {'id': 'chatcmpl-fb', 'model': alternate, 'choices': [
+                {'index': 0, 'message': {'role': 'assistant', 'content': 'OK'}, 'finish_reason': 'stop'},
+            ], 'usage': {'prompt_tokens': 2, 'completion_tokens': 1, 'total_tokens': 3}}
+            if not stream:
+                return httpx.Response(200, json=chunk)
+            choice = chunk['choices'][0]
+            choice['delta'] = choice.pop('message')
+            return httpx.Response(200, content=('data: ' + json.dumps(chunk) + '\n\ndata: [DONE]\n\n').encode(),
+                                  headers={'content-type': 'text/event-stream'})
+
+        def client(*a, **kw):
+            result = httpx.AsyncClient(transport=httpx.MockTransport(send))
+            replies.append(result)
+            return result
+
+        with mock.patch.object(config, 'http_client', client):
+            for path in ('/v1/chat/completions', '/v1/responses', '/v1/messages'):
+                for stream in (False, True):
+                    for permitted in (False, True):
+                        with self.subTest(path=path, stream=stream, permitted=permitted):
+                            before = db.query_one('SELECT COUNT(*) AS c FROM request_logs')['c']
+                            body = (self._body(stream=stream) if path != '/v1/responses'
+                                    else {'model': original, 'input': 'hi', 'stream': stream})
+                            seen.clear()
+                            res = self.c.post(path, json=body, headers={
+                                'Authorization': 'Bearer ' + (self.key if permitted else limited),
+                            })
+                            self.assertEqual(seen, [original, alternate] if permitted else [original])
+                            self.assertTrue(all(c.is_closed for c in replies))
+                            self.assertEqual(res.status_code, 200 if permitted else 429)
+                            if permitted:
+                                self.assertIn('OK', res.text)
+                            self.assertEqual(db.query_one('SELECT COUNT(*) AS c FROM request_logs')['c'], before + 1)
+                            row = db.query_one('SELECT * FROM request_logs ORDER BY id DESC LIMIT 1')
+                            self.assertEqual((row['model'], row['mapped_model']), (original, seen[-1]))
+                            self.assertEqual(row['status'], res.status_code)
+
+    def test_failed_alternate_delivery_keeps_actual_model_without_replay(self) -> None:
+        import httpx
+        from server import config, db
+        from server.services import ratefallback
+
+        original, alternate = 'cn:glm-5.3-flash', 'cn:glm-5.3'
+        db.set_setting(ratefallback.SETTING_KEY, {original: alternate})
+        self.addCleanup(db.execute, 'DELETE FROM settings WHERE key=?', (ratefallback.SETTING_KEY,))
+        seen = []
+
+        async def send(req):
+            seen.append(json.loads(req.content)['model'])
+            if len(seen) == 1:
+                return httpx.Response(429, json={'error': {'code': 6004}})
+            raise httpx.ReadError('mock interrupted after send', request=req)
+
+        with mock.patch.object(config, 'http_client',
+                               lambda *a, **kw: httpx.AsyncClient(transport=httpx.MockTransport(send))):
+            for path in ('/v1/chat/completions', '/v1/responses', '/v1/messages'):
+                for stream in (True, False):
+                    with self.subTest(path=path, stream=stream):
+                        seen.clear()
+                        body = (self._body(stream=stream) if path != '/v1/responses'
+                                else {'model': original, 'input': 'hi', 'stream': stream})
+                        resp = self.c.post(path, json=body, headers={'Authorization': 'Bearer ' + self.key})
+                        self.assertEqual(resp.status_code, 502)
+                        self.assertEqual(seen, [original, alternate])
+                        row = db.query_one('SELECT model, mapped_model, status FROM request_logs ORDER BY id DESC LIMIT 1')
+                        self.assertEqual(tuple(row), (original, alternate, 502))
+
     def test_model_busy_envelopes_preserve_reason_and_wait_across_protocols(self) -> None:
         from server import db
         from server.tests.test_model_busy import busy, legacy

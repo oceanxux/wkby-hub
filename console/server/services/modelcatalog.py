@@ -4,9 +4,9 @@
 
   1. **腾讯模型接口**（首选）：用本地账号直连腾讯，能拿到显示名（`name`）、
      真实上下文（maxInputTokens）、最大输出、以及**推理档位**
-     （`reasoning.supportedEfforts`）。这些字段上游的 `/v1/models` 会丢掉。
-  2. **上游 /v1/models**（回退）：只给 id / 上下文 / 最大输出。腾讯接口调不通
-     （账号全过期、网络问题）时用这一级，保证页面不空白。
+     （`reasoning.supportedEfforts`）。
+  2. **上游 /v1/models**（回退）：按版本筛选 workbuddy2api 返回的目录。网关
+     没有可用账号或动态取数失败时也会返回空列表，不能把它当成拉取成功。
 
 为什么需要缓存：每次进页面都打腾讯接口既慢又容易被风控。这里缓存 5 分钟，
 并在失败时做短暂的负缓存，避免连续失败时反复重试。
@@ -17,11 +17,11 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
-import json
+import math
 import time
 
 from .. import config
-from . import modelpromotions, native_modality, tencent, wb2api
+from . import modelpromotions, native_modality, tencent, upstreamerrors, wb2api
 from .media_model_fallback import builtin_media_models
 from .realm import GLOBAL, routable_realm
 
@@ -39,7 +39,19 @@ _inflight: dict[tuple[str, int, int], asyncio.Task] = {}
 
 
 def _slot(realm: str) -> dict:
-    return _cache.setdefault(realm, {'at': 0.0, 'ttl': 0, 'payload': None})
+    # 登录、续期会原子替换账号文件，增删和停用也会更新目录时间。只读元数据，
+    # 让另一个进程落盘的新账号也能立即摆脱旧的失败缓存，不重复扫描账号池。
+    try:
+        stamp = config.AUTH_DIR.stat().st_mtime_ns
+    except OSError:
+        stamp = None
+    revision = (config.AUTH_DIR, stamp)
+    slot = _cache.setdefault(realm, {'at': 0.0, 'ttl': 0, 'payload': None, 'revision': revision})
+    if slot.get('revision', revision) != revision:
+        # 目录变动不解除模型服务要求的等待，也不能把上一账号的结果带给新账号。
+        slot = _cache[realm] = {'at': 0.0, 'ttl': 0, 'payload': None, 'revision': revision,
+                                'retry_until': slot.get('retry_until', 0)}
+    return slot
 
 
 # 系列归属：腾讯接口不返回，这里按模型 id 的前缀做**命名约定推导**。
@@ -231,6 +243,10 @@ _EFFORT_EXTEND: dict[str, dict[str, list[str]]] = {
 }
 
 
+def _strings(value: object) -> list[str]:
+    return [s.strip() for s in value if isinstance(s, str) and s.strip()] if isinstance(value, list) else []
+
+
 def _decorate(items: list[dict], realm: str = 'cn') -> list[dict]:
     """规范化模型条目，并按三级规则补齐推理档位。
 
@@ -255,7 +271,7 @@ def _decorate(items: list[dict], realm: str = 'cn') -> list[dict]:
         mid = str(m.get('id') or '')
         if not mid:
             continue
-        remote = [str(x) for x in (m.get('efforts') or []) if x]
+        remote = _strings(m.get('efforts'))
         default = str(m.get('default_effort') or '').strip()
         if remote:
             efforts, eff_default = remote, default
@@ -287,9 +303,9 @@ def _decorate(items: list[dict], realm: str = 'cn') -> list[dict]:
             # 官方客户端的默认视频模型（/v3/config 的 defaultVideoModel）。
             'is_default_video': m.get('is_default_video') is True,
             **native_modality.describe(mid),
-            'name': m.get('name') or '',
-            'context_length': int(m.get('context_length') or 0),
-            'max_output_tokens': int(m.get('max_output_tokens') or 0),
+            'name': m['name'] if isinstance(m.get('name'), str) else '',
+            'context_length': tencent.model_token_limit(m.get('context_length')),
+            'max_output_tokens': tencent.model_token_limit(m.get('max_output_tokens')),
             'efforts': efforts,
             'series': series_of(mid),
             # 默认推理档位；空 = 未声明（由上游自行回退到硬编码默认）
@@ -297,7 +313,8 @@ def _decorate(items: list[dict], realm: str = 'cn') -> list[dict]:
             # 平台图片输入声明保留 true/false/unknown 与官方来源冲突。
             'supports_images': m.get('supports_images') if type(m.get('supports_images')) is bool else None,
             'image_input_conflict': m.get('image_input_conflict') is True,
-            'image_input_sources': dict(m.get('image_input_sources') or {}),
+            'image_input_sources': (dict(m['image_input_sources'])
+                                    if isinstance(m.get('image_input_sources'), dict) else {}),
             # ── 上游 2026-09-15 补齐的目录字段 ──
             # 模型描述（腾讯的 descriptionZh，中文）
             'description': str(m.get('description') or ''),
@@ -305,7 +322,7 @@ def _decorate(items: list[dict], realm: str = 'cn') -> list[dict]:
             # 用户据此挑更省的模型。仅展示，不参与选号（与上游口径一致）。
             'credits': str(m.get('credits') or ''),
             'vendor': str(m.get('vendor') or ''),
-            'tags': list(m.get('tags') or []),
+            'tags': _strings(m.get('tags')),
             'is_default': bool(m.get('is_default')),
             'supports_reasoning': bool(m.get('supports_reasoning')),
             'supports_tool_call': bool(m.get('supports_tool_call')),
@@ -320,9 +337,11 @@ def _unavailable(errors: list[str]) -> dict:
             'via': '', 'errors': errors}
 
 
-def _present(result: dict, now: float) -> dict:
+def _present(result: dict, now: float, slot: dict) -> dict:
     """只将当前有效的展示字段返回给客户端，不在缓存或模型价格上原地修改。"""
     out = dict(result)
+    if (until := slot.get('retry_until', 0)) > now:
+        out['retry_after'] = math.ceil(until - now)
     rules = out.pop('_promotion_rules', None)
     if rules:
         out['models'] = [
@@ -343,12 +362,13 @@ async def catalog(realm: str = 'cn', force: bool = False) -> dict:
     slot = _slot(realm)
     now = time.time()
     # 手动刷新也遵守服务端等待时间，避免多个入口持续重试同一份目录。
-    if slot['payload'] is not None and (
-        now < slot.get('retry_until', 0) or (not force and now - slot['at'] < slot['ttl'])
+    if now < slot.get('retry_until', 0) or (
+        slot['payload'] is not None and not force and 0 <= now - slot['at'] < slot['ttl']
     ):
-        out = _present(slot['payload'], now)
+        payload = slot['payload'] or _unavailable(['账号已变更，仍需等待模型服务允许重试'])
+        out = _present(payload, now, slot)
         out['cached'] = True
-        out['cache_age'] = int(now - slot['at'])
+        out['cache_age'] = max(0, int(now - slot['at'])) if slot['payload'] else 0
         return out
 
     loop = asyncio.get_running_loop()
@@ -358,7 +378,7 @@ async def catalog(realm: str = 'cn', force: bool = False) -> dict:
         task = asyncio.create_task(_refresh_catalog(realm, force, slot, key))
         _inflight[key] = task
     result = await asyncio.shield(task)
-    return dict(_present(result, time.time()), cached=False, cache_age=0)
+    return dict(_present(result, time.time(), slot), cached=False, cache_age=0)
 
 
 async def _refresh_catalog(realm: str, force: bool, slot: dict, key: tuple[str, int, int]) -> dict:
@@ -369,7 +389,7 @@ async def _refresh_catalog(realm: str, force: bool, slot: dict, key: tuple[str, 
         result = await _build(realm, force=force)
         if routable_realm({'realm': realm}) != realm:
             return _unavailable(['该版本已停用，已丢弃目录结果'])
-        if _cache.get(realm) is not slot:
+        if _cache.get(realm) is not slot or _slot(realm) is not slot:
             return _unavailable(['目录已失效，请重新获取'])
         slot.update({
             'at': time.time(),
@@ -402,23 +422,38 @@ async def _build(realm: str, force: bool = False) -> dict:
     except Exception:  # noqa: BLE001
         return _unavailable(['读取本地账号失败'])
     if not candidates:
-        errors.append(f'没有可用的{"国际版" if realm == "global" else "国内版"}账号')
+        if not rows:
+            errors.append('默认分组没有当前版本的账号，请检查版本和账号目录')
+        elif all(a.get('is_expired') for a in rows):
+            errors.append('当前版本的账号凭证均已过期，请续期或重新登录')
+        else:
+            errors.append('当前版本没有可用账号，请检查停用状态、凭证和有效期')
         if any(a.get('proxy') or a.get('realm_unavailable') or a.get('disabled_by_panel')
                or a.get('invalid_reason') for a in rows):
             return _unavailable(errors)
 
     retry_after = 0
-    attempted = False
+    attempts = 0
 
     def on_failure(status: int, signal: str, wait: int | None) -> None:
         nonlocal retry_after
         retry_after = max(retry_after, _TTL_FAIL, wait or 0)
+        message = upstreamerrors.AUTH_MESSAGES.get(signal) or {
+            401: '腾讯模型接口拒绝了账号认证，请检查登录状态',
+            403: '腾讯模型接口拒绝访问，请检查账号权限',
+            429: '腾讯模型接口限制了请求频率',
+        }.get(status, '腾讯模型接口拒绝请求或暂不可用')
+        if message not in errors:
+            errors.append(message)
 
-    for acct in candidates[:3]:
+    for acct in candidates:
+        if attempts >= 3:
+            break
         token = _load_token(acct)
         if not token:
             continue
-        attempted = True
+        # 已暂停、登录失效等在本地即被排除的账号不消耗三次在线查询的预算。
+        attempts += 1
         notes: list[str] = []
         promotion_rules: dict = {}
 
@@ -426,7 +461,7 @@ async def _build(realm: str, force: bool = False) -> dict:
             return _cache.get(realm) is slot and _load_token(account) == expected
 
         ok, data = await tencent.fetch_models(
-            {'access_token': token, 'realm': realm,
+            {'access_token': token, 'realm': realm, 'uid': acct.get('uid', ''),
              'domain': acct.get('domain', ''),
              'proxy': acct.get('proxy', ''),
              'proxy_session': config.route_session_name(acct)},
@@ -440,7 +475,6 @@ async def _build(realm: str, force: bool = False) -> dict:
             return _unavailable(['查询期间账号或线路已变化，请重新获取模型目录'])
         if retry_after:
             slot['retry_until'] = max(slot.get('retry_until', 0), time.time() + retry_after)
-            errors.append(f'模型服务拒绝请求或暂不可用，请在 {retry_after} 秒后重试')
             if not ok or not isinstance(data, list) or not data:
                 return _unavailable(errors)
         if ok and isinstance(data, list) and data:
@@ -454,16 +488,17 @@ async def _build(realm: str, force: bool = False) -> dict:
                 'via': acct.get('nickname') or acct.get('uid') or '',
                 'errors': errors + notes,
                 'partial': bool(retry_after or notes),
+                'builtin_media': bool(builtin_added),
                 '_promotion_rules': promotion_rules,
             }
         if acct.get('proxy'):
             return _unavailable(['账号绑定线路的模型查询失败，请检查线路'])
-        errors.append(f'{acct.get("nickname") or acct.get("uid")} 的模型查询失败')
+        errors.extend(notes or ['腾讯模型目录查询失败'])
 
-    if candidates and not attempted:
-        return _unavailable(['可查询模型的账号已变更或暂停，请稍后重试'])
+    if candidates and not attempts:
+        return _unavailable(['可查询模型的账号已变更、暂停或登录失效，请检查账号状态'])
 
-    # 回退：上游 /v1/models（字段少，但至少保证页面有内容）。
+    # 回退：上游 /v1/models。动态网关在没有健康账号或查询失败时也会返回 200 + []。
     # 注意上游的清单里带 `cn:` / `global:` 前缀，必须按版本挑出属于本版本的那些，
     # 否则两个版本的模型会混在一页里。
     ok, data = await wb2api.get_models()
@@ -481,15 +516,32 @@ async def _build(realm: str, force: bool = False) -> dict:
                     'source': 'upstream',
                     'source_label': ('上游 /v1/models + 客户端内置媒体模型兜底'
                                      if builtin_added else
-                                     '上游 /v1/models（无显示名；推理档位取上游透出值）'),
+                                     '上游 /v1/models'),
                     'via': 'workbuddy2api',
                     'errors': errors,
+                    'builtin_media': bool(builtin_added),
                 }
-            errors.append(f'上游清单里没有{"国际版" if realm == "global" else "国内版"}条目')
+            errors.append('上游 /v1/models 没有当前版本的有效条目')
+        elif isinstance(items, list):
+            errors.append('上游 /v1/models 返回空列表，请检查网关是否已加载可用账号')
+        else:
+            errors.append('上游 /v1/models 响应格式异常')
     else:
-        errors.append(f'上游 /v1/models 失败: {data}')
+        failure = data if isinstance(data, dict) else {}
+        status = failure.get('status')
+        wait = failure.get('retry_after')
+        if type(wait) is int and 0 < wait <= 86400:
+            slot['retry_until'] = max(slot.get('retry_until', 0), time.time() + wait)
+        if status in (401, 403):
+            errors.append(f'上游 /v1/models 拒绝访问，请检查面板与网关的 API 密钥配置 · HTTP {status}')
+        elif type(status) is int and 100 <= status <= 599:
+            errors.append(f'/v1/models · HTTP {status}')
+        elif failure.get('code') == 'invalid_response':
+            errors.append('上游 /v1/models 响应格式异常')
+        else:
+            errors.append('无法连接上游 /v1/models，请检查网关运行状态和地址')
 
-    return _unavailable(errors)
+    return _unavailable(list(dict.fromkeys(errors)))
 
 
 # 上游 /v1/models 的字段名 → 我们内部统一的字段名。
@@ -517,7 +569,7 @@ def _map_upstream_model_fields(m: dict) -> dict:
     for src, dst in _UPSTREAM_FIELD_MAP.items():
         if src in m:
             if dst == 'efforts':
-                out[dst] = [str(x) for x in (m.get(src) or []) if x]
+                out[dst] = _strings(m.get(src))
             else:
                 out[dst] = str(m.get(src) or '')
     if 'supports_images' in m:
@@ -532,10 +584,10 @@ def _strip_realm_prefix(m: dict) -> dict:
     上游 `/v1/models` 输出的名字带版本前缀（网关侧约定），界面展示时不需要，
     而且同一个裸名可能在两个版本各有一份；保留前缀会导致显示成 `cn:glm-5.2`。
     """
-    mid = str(m.get('id') or '')
+    mid = str(m.get('id') or '').strip()
     for pref in ('cn:', 'global:'):
         if mid.lower().startswith(pref):
-            mid = mid[len(pref):]
+            mid = mid[len(pref):].strip()
             break
     return {**m, 'id': mid}
 
@@ -610,7 +662,7 @@ def cached_ids(realm: str, *, chat_only: bool = False) -> set[str] | None:
     缓存按版本区分，id 保持模型中心的原始拼写，通常为不带版本前缀的裸名。
     导出聊天客户端配置时可传 chat_only，排除生图、视频和对应的静态兜底模型。
     """
-    slot = _cache.get(realm)
+    slot = _slot(realm) if realm in _cache else None
     payload = (slot or {}).get('payload')
     models = (payload or {}).get('models') if isinstance(payload, dict) else None
     if not models or routable_realm({'realm': realm}) != realm:

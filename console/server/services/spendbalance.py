@@ -15,6 +15,7 @@ import httpx
 
 _SCALE = 1_000_000
 _SUMMARY_SCALE = 100_000_000
+_SUMMARY_AMOUNT_LIMIT = 64
 _MAX_UNITS = 2**63 - 1
 _BILLING = {'cn': 'https://www.codebuddy.cn', 'global': 'https://www.workbuddy.ai'}
 _TZ = timezone(timedelta(hours=8))
@@ -75,10 +76,14 @@ def _summary_object(items: list[tuple[str, object]]) -> dict:
     return _unique_object(items)
 
 
-def _decimal(raw: str) -> Decimal:
-    if len(raw) > 32 or 'e' in raw.lower() or raw in ('NaN', 'Infinity', '-Infinity'):
+def _decimal(raw: str, limit: int = 32) -> Decimal:
+    if len(raw) > limit or 'e' in raw.lower() or raw in ('NaN', 'Infinity', '-Infinity'):
         raise _BalanceError('amount', '不支持的数值格式')
     return Decimal(raw)
+
+
+def _summary_decimal(raw: str) -> Decimal:
+    return _decimal(raw, _SUMMARY_AMOUNT_LIMIT)
 
 
 def _summary_integer(raw: str) -> int:
@@ -100,7 +105,8 @@ def _verified_envelope(response: httpx.Response, *, summary_uid: str | None = No
         raise ValueError('接口响应无效')
     integer = _enterprise_integer if enterprise else int
     try:
-        envelope = json.loads(response.content.decode('utf-8'), parse_float=_decimal, parse_constant=_decimal,
+        envelope = json.loads(response.content.decode('utf-8'), parse_constant=_decimal,
+                              parse_float=_summary_decimal if summary_uid is not None else _decimal,
                               parse_int=_summary_integer if summary_uid is not None else integer,
                               object_pairs_hook=_summary_object if summary_uid is not None else _unique_object)
     except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
@@ -121,18 +127,31 @@ def verified_data(response: httpx.Response, *, summary_uid: str | None = None) -
     return _verified_envelope(response, summary_uid=summary_uid)['data']
 
 
-def _units(value: object, scale: int = _SCALE) -> int:
+def _units(value: object, scale: int = _SCALE, *, cycle_used: bool = False) -> int:
     """企业额度保留六位。个人 summary 另支持原始十进制字符串和八位有效小数。"""
-    if scale == _SUMMARY_SCALE and isinstance(value, str) and _AMOUNT.fullmatch(value):
-        value = _decimal(value)
+    if scale == _SUMMARY_SCALE and isinstance(value, str):
+        if len(value) > _SUMMARY_AMOUNT_LIMIT or not _AMOUNT.fullmatch(value):
+            raise _BalanceError('amount', '积分数值无效')
+        value = Decimal(value)
     if (type(value) not in (int, Decimal) or value < 0
             or isinstance(value, Decimal) and value.is_signed()):
         raise _BalanceError('amount', '积分数值无效')
     numerator, denominator = value.as_integer_ratio()
     result, remainder = divmod(numerator * scale, denominator)
+    # #657 个人周期已用量由减法生成。只消除距八位定点值不足 10^-16 积分的尾差。
+    # 使用精确整数比，不能让 Decimal 上下文先吞掉尾数。余量、冻结与总额始终精确。
+    if (remainder and cycle_used and scale == _SUMMARY_SCALE and result < _MAX_UNITS
+            and min(remainder, denominator - remainder) * _SUMMARY_SCALE < denominator):
+        result += int(2 * remainder >= denominator)
+        remainder = 0
     if remainder or result > _MAX_UNITS:
         raise _BalanceError('amount', '积分数值超出有效范围')
     return result
+
+
+def summary_used_decimal(raw: str) -> Decimal:
+    """普通套餐查询和消费核验对完整周期的已用量采用相同规则。"""
+    return Decimal(_units(raw, _SUMMARY_SCALE, cycle_used=True)) / _SUMMARY_SCALE
 
 
 def adjusted_remain(size: _Amount, used: _Amount, remain: _Amount, frozen: _Amount) -> _Amount:
@@ -217,9 +236,9 @@ class _CreditPackage:
 
 
 def _cycle_amounts(item: dict) -> _CreditPackage:
-    capacity, used, remain = (_units(item.get(key), _SUMMARY_SCALE) for key in (
-        'cycletotalcapacity', 'cycleusedcapacity', 'cycleremaincapacity',
-    ))
+    capacity = _units(item.get('cycletotalcapacity'), _SUMMARY_SCALE)
+    used = _units(item.get('cycleusedcapacity'), _SUMMARY_SCALE, cycle_used=True)
+    remain = _units(item.get('cycleremaincapacity'), _SUMMARY_SCALE)
     frozen = _units(item.get('cyclefrozencapacity', 0), _SUMMARY_SCALE)
     available = adjusted_remain(capacity, used, remain, frozen)
     return _CreditPackage(item, capacity, used, remain, frozen, available)
@@ -317,7 +336,7 @@ def _check_credit_groups(groups: object, uid: str, packages: dict[str, _CreditPa
         _check_legacy_groups(groups, uid, packages, expected)
         return {}
     except ValueError as exc:
-        if failure_reason(exc) == 'identity':
+        if failure_reason(exc) in ('identity', 'amount'):
             raise
         raise _BalanceError('group_mismatch', '积分分组无法核实') from exc
 

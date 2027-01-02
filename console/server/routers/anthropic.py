@@ -39,7 +39,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from .. import config, iputil, keysvc, upstreamsvc
 from ..routers.security import get_config as get_security_config
-from ..services import grouppool, imagebudget, streamdecode, tap as tap_svc, upstreamerrors, upstreamtimeout
+from ..services import egress, grouppool, imagebudget, ratefallback, streamdecode, tap as tap_svc, upstreamerrors, upstreamtimeout
 from ..services.anthropic_search import (
     InvalidSearchResult,
     build_web_search_message as _build_web_search_message,
@@ -1194,32 +1194,34 @@ async def messages(request: Request):
         up_headers['X-Trace-ID'] = trace_id
     started = time.time()
     await imagebudget.apply(payload)
+    egress.set_current_route(egress.hop_route_label(upstream))
 
     if not stream:
         try:
-            async with grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5) as client:
-                resp = await client.post(url, json=payload,
-                                         headers=up_headers)
+            resp, data, failure, mapped = await ratefallback.post_with_fallback(
+                upstream, url, payload, up_headers,
+                key=key, mapped=mapped,
+                http_failure_fn=gateway._http_failure,
+                timeout_fn=upstreamtimeout.read_timeout_seconds,
+            )
+            first_byte_ms = gateway.requesttiming.first_byte_ms(resp, started)
             latency = int((time.time() - started) * 1000)
-            usage: dict = {}
-            try:
-                data = resp.json()
-                usage = data.get('usage') or {}
-            except Exception:  # noqa: BLE001
-                data = None
-            failure = gateway._http_failure(resp, data)
+            raw_usage = data.get('usage') if isinstance(data, dict) else None
+            usage = raw_usage if isinstance(raw_usage, dict) else {}
             if failure and failure.body is not data:
                 data, usage = failure.body, {}
             status_code = failure.status if failure else resp.status_code
             error = failure.text[:500] if failure else None
             # 整份 usage 交过去（而不是只取 credit）：扣费与提示词缓存三段
             # 都在这一份里，分开取就会出现「某条协议缓存永远是空的」（issue #69）。
+            af = gateway._account_fields(resp, failure, backfill=backfill)
+            af.setdefault('egress_route', egress.current_request_route() or egress.hop_route_label(upstream))
             gateway._record(
                 key, ip, model, mapped or '', status_code,
                 _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
                 latency, ua, error, False,
                 usage=usage, effort=effort, protocol='anthropic',
-                **gateway._account_fields(resp, failure, backfill=backfill),
+                first_byte=first_byte_ms, **af,
             )
             # 抓包：body 是 Anthropic 原形（客户端意图），payload 是转换后真正
             # 发往上游的 OpenAI 体 —— 排查「转换层吃了什么字段」要靠后者。
@@ -1260,7 +1262,8 @@ async def messages(request: Request):
         except Exception as exc:  # noqa: BLE001
             diagnostic = gateway._upstream_diagnostic(exc, upstream)
             latency = int((time.time() - started) * 1000)
-            gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, False,
+            gateway._record(key, ip, model, ratefallback.attempted_model(payload, mapped),
+                            502, 0, 0, latency, ua, diagnostic, False,
                             account_expected=backfill and gateway._account_expected_after_error(exc), protocol='anthropic')
             tap_svc.capture(
                 body=client_body, headers=request.headers.items(), key=key, ua=ua,
@@ -1271,23 +1274,28 @@ async def messages(request: Request):
             return _err(gateway._UPSTREAM_UNAVAILABLE, 502, 'api_error')
 
     # ── 流式 ────────────────────────────────────────────────
-    client = grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5)
     try:
-        req = client.build_request('POST', url, json=payload,
-                                   headers=up_headers)
-        resp = await client.send(req, stream=True)
+        client, resp, failure, chunks, mapped = await ratefallback.stream_with_fallback(
+            upstream, url, payload, up_headers,
+            key=key, mapped=mapped,
+            handshake_fn=gateway._stream_handshake,
+            timeout_fn=upstreamtimeout.read_timeout_seconds,
+            handshake_limit=MAX_SSE_BUFFER,
+        )
+        first_byte_ms = gateway.requesttiming.first_byte_ms(resp, started)
     except Exception as exc:  # noqa: BLE001
         diagnostic = gateway._upstream_diagnostic(exc, upstream)
-        await client.aclose()
         latency = int((time.time() - started) * 1000)
-        gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, True,
+        gateway._record(key, ip, model, ratefallback.attempted_model(payload, mapped),
+                        502, 0, 0, latency, ua, diagnostic, True,
                         account_expected=backfill and gateway._account_expected_after_error(exc), protocol='anthropic')
         return _err(gateway._UPSTREAM_UNAVAILABLE, 502, 'api_error')
 
     status_code = resp.status_code
     account_fields = gateway._account_fields(resp, backfill=backfill)
+    account_fields.setdefault('egress_route',
+                              egress.route_of(client) or egress.hop_route_label(upstream))
 
-    failure, chunks = await gateway._stream_handshake(resp, client, limit=MAX_SSE_BUFFER)
     if failure:
         # 握手已失败。请求级拒绝在开流前按 HTTP 错误返回，旧错误仍保留客户端
         # 期待的 error → message_stop 事件顺序。
@@ -1295,6 +1303,8 @@ async def messages(request: Request):
         error = failure.text[:500]
         if failure.structured_error:
             account_fields = gateway._account_fields(resp, failure, backfill=backfill)
+            account_fields.setdefault('egress_route',
+                                      egress.route_of(client) or egress.hop_route_label(upstream))
             doc = {'type': 'error', **failure.body}
             if failure.request_rejected:
                 content = JSONResponse(doc).body
@@ -1308,7 +1318,8 @@ async def messages(request: Request):
                           'message': error},
             }) + b''.join(translator.finish(None, force=True))
         gateway._record(key, ip, model, mapped or '', failure.status, 0, 0, latency,
-                        ua, error, True, effort=effort, protocol='anthropic', **account_fields)
+                        ua, error, True, effort=effort, protocol='anthropic',
+                        first_byte=first_byte_ms, **account_fields)
         tap_svc.capture(
             body=client_body, headers=request.headers.items(), key=key, ua=ua,
             path='/v1/messages', protocol='anthropic', status=failure.status,
@@ -1326,6 +1337,7 @@ async def messages(request: Request):
     client_stream = tap_svc.RawStream()
 
     async def gen():
+        nonlocal first_byte_ms
         usage: dict = {}
         pending = ''
         events = streamdecode.SSEEvents(MAX_SSE_BUFFER)
@@ -1352,6 +1364,10 @@ async def messages(request: Request):
                     error_text = gateway.CLIENT_DISCONNECTED
                     abort = True
                     break
+                if first_byte_ms is None and piece:
+                    first_byte_ms = gateway.requesttiming.first_byte_ms(resp, started)
+                    if first_byte_ms is None:
+                        first_byte_ms = max(0, int((time.time() - started) * 1000))
                 raw_stream.feed(piece)
                 # 首帧打点：只记一次；与 last_activity_at 是两个独立变量，
                 # 一个记首次到达、一个记最近活跃，互不覆盖。
@@ -1472,7 +1488,8 @@ async def messages(request: Request):
                     _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
                     latency, ua, error_text, True,
                     usage=usage, first_token=first_token_ms, first_frame=first_frame_ms,
-                    effort=effort, protocol='anthropic', **account_fields,
+                    first_byte=first_byte_ms, effort=effort, protocol='anthropic',
+                    **account_fields,
                 )
                 tap_svc.capture(
                     body=client_body, headers=request.headers.items(), key=key, ua=ua,

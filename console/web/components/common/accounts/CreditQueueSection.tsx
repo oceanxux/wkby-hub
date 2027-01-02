@@ -11,7 +11,8 @@ import {Label} from '@/components/ui/label';
 import {Switch} from '@/components/ui/switch';
 import {accountApi, errText} from '@/lib/api';
 import {
-  QUEUE_FIELDS, QUEUE_LIMITS, queueDraft, queueFieldValid, queueSubmission, queueUnknownReasons, type QueueDraft,
+  QUEUE_FIELDS, QUEUE_LIMITS, queueDraft, queueFieldValid, queueProgress, queueSubmission, queueUnknownReasons,
+  type QueueDraft,
 } from '@/lib/credit-queue';
 import {fmtDateTime} from '@/lib/format';
 import {useT} from '@/lib/i18n/provider';
@@ -104,28 +105,43 @@ export function CreditQueueSection() {
   const [draft, setDraft] = useState<QueueDraft | null>(null);
   const [action, setAction] = useState<Action | null>(null);
   const [failed, setFailed] = useState(false);
-  const seq = useRef(0);
+  const [watchRevision, setWatchRevision] = useState<string | null>(null);
+  const mounted = useRef(false);
   const pending = useRef(false);
-  const reading = useRef(false);
+  const reading = useRef<AbortController | null>(null);
 
   // 心跳只更新服务器快照。草稿保留原 revision，避免覆盖另一位管理员的新设置。
   const load = useCallback(async () => {
-    if (pending.current || reading.current) return;
-    reading.current = true;
-    const mine = ++seq.current;
+    if (!mounted.current || pending.current || reading.current) return;
+    const controller = new AbortController();
+    reading.current = controller;
     try {
-      const current = await accountApi.creditQueue();
-      if (mine !== seq.current) return;
+      const current = await accountApi.creditQueue(controller.signal);
+      if (controller.signal.aborted) return;
       setData(current);
       setFailed(false);
     } catch {
-      if (mine === seq.current) setFailed(true);
+      if (!controller.signal.aborted) setFailed(true);
     } finally {
-      reading.current = false;
+      if (reading.current === controller) reading.current = null;
     }
   }, []);
-  useEffect(() => { void load(); }, [load]);
-  useHeartbeat(load, data?.running ? 3000 : 30000);
+  useEffect(() => {
+    mounted.current = true;
+    void load();
+    return () => {
+      mounted.current = false;
+      reading.current?.abort();
+      reading.current = null;
+    };
+  }, [load]);
+  // 启用后由后台调度首轮。短暂加快只读刷新，避免错过开跑，不自动重发操作。
+  useEffect(() => {
+    if (!watchRevision) return;
+    const timer = window.setTimeout(() => setWatchRevision(null), 30000);
+    return () => window.clearTimeout(timer);
+  }, [watchRevision]);
+  useHeartbeat(load, data?.running || watchRevision ? 3000 : 30000);
 
   if (!data) {
     return failed ? <LoadError onRetry={load} message={t('creditQueue.loadFailed')} /> : (
@@ -136,6 +152,7 @@ export function CreditQueueSection() {
   }
 
   const {plan, groups, running, restoring} = data;
+  const progress = queueProgress(data);
   const form = draft ?? queueDraft(plan);
   const next = queueSubmission(plan, form);
   const stale = form.revision !== plan.revision;
@@ -149,7 +166,9 @@ export function CreditQueueSection() {
   async function perform(which: Action) {
     if (pending.current || !next) return;
     pending.current = true;
-    seq.current++;
+    // 写前心跳可能还在路上。它不能抢占写后的刷新，也不能覆盖新结果。
+    reading.current?.abort();
+    reading.current = null;
     setAction(which);
     try {
       const result = which === 'save' ? await accountApi.saveCreditQueue(next) :
@@ -157,9 +176,17 @@ export function CreditQueueSection() {
       setData(result);
       setFailed(false);
       setDraft(null);
-      if (which === 'save') notify.ok(t('tasks.planSaved'));
+      if (which === 'save') {
+        setWatchRevision(result.plan.enabled ? result.plan.revision : null);
+        notify.ok(t('tasks.planSaved'));
+      }
     } catch (e) {
-      notify.err(isAxiosError(e) && e.response?.status === 409 ? t('creditQueue.conflict') : errText(e));
+      // 超时后后台可能已开跑。先拿到新状态再允许操作，绝不重试写请求。
+      setFailed(true);
+      const status = isAxiosError(e) ? e.response?.status : undefined;
+      if (status === 409) notify.err(t('creditQueue.conflict'));
+      else if (status === 400 || status === 403) notify.err(errText(e));
+      else notify.err(t('creditQueue.unconfirmed'));
     } finally {
       pending.current = false;
       setAction(null);
@@ -256,9 +283,23 @@ export function CreditQueueSection() {
                 onConfirm={() => perform('restore')}
               />
             )}
-            <span role="status" className="flex items-center gap-2 text-xs text-muted-foreground">
-              {running && <Loader2 aria-hidden className="size-4 motion-safe:animate-spin" />}
-              {running && t(restoring ? 'creditQueue.restoring' : 'creditQueue.running')}
+            <span role="status" className="flex min-w-0 items-center gap-2 text-xs leading-5 text-muted-foreground">
+              {running && !failed && (
+                <>
+                  <Loader2 aria-hidden className="size-4 shrink-0 motion-safe:animate-spin" />
+                  {progress ? (
+                    <span className="flex min-w-0 flex-wrap gap-x-2 [overflow-wrap:anywhere]">
+                      <span>{progress.group.id ? progress.group.name : t('accounts.groupDefault')}</span>
+                      <span>{t(restoring ? 'creditQueue.restoring' : `creditQueue.stage.${progress.stage}`)}</span>
+                      {!restoring && (
+                        <span className="tabular-nums">
+                          {t('creditQueue.checked', {checked: progress.checked, unknown: progress.unknown})}
+                        </span>
+                      )}
+                    </span>
+                  ) : t(restoring ? 'creditQueue.restoring' : 'creditQueue.running')}
+                </>
+              )}
             </span>
           </div>
           {!plan.enabled && !running && managed > 0 && (

@@ -28,11 +28,11 @@ from .creditreserve import (
     CREDIT_RESERVE_CONFLICT, CreditReserveConflict, conflicted_uids, load_account_json,
     validate_credit_reserve,
 )
-from .filelock import account_mutation_lock, upstream_config_lock
+from .filelock import RefreshLockBusy, account_mutation_lock, upstream_config_lock
 from . import realm as _realm
 from .errtext import err_text
 from .realm import supports_checkin
-from .upstreamerrors import AUTH_REASONS
+from .upstreamerrors import AUTH_REASONS, retry_seconds
 
 logger = logging.getLogger(__name__)
 _AUTH_BY_REASON = {reason: kind for kind, reason in AUTH_REASONS.items()}
@@ -117,6 +117,37 @@ def _account_edit_identity(raw: dict) -> tuple[str, str, str]:
     return uid, str(enterprise), _realm.stored_realm(raw)
 
 
+def expected_account(body: dict) -> dict:
+    """路由编排的草稿按文件名索引，提交时可附带列表中看到的账号身份。"""
+    expected = {}
+    if 'expected_uid' in body:
+        uid = body['expected_uid']
+        if not isinstance(uid, str) or not uid.strip():
+            raise ValueError('expected_uid 必须是非空字符串')
+        expected['expected_uid'] = uid.strip()
+    if 'expected_realm' in body:
+        if body['expected_realm'] not in ('cn', 'global'):
+            raise ValueError('expected_realm 必须是 cn 或 global')
+        expected['expected_realm'] = body['expected_realm']
+    if 'expected_enterprise_id' in body:
+        if not isinstance(body['expected_enterprise_id'], str):
+            raise ValueError('expected_enterprise_id 必须是字符串')
+        expected['expected_enterprise_id'] = body['expected_enterprise_id']
+    return expected
+
+
+def check_account_identity(raw: dict, *, expected_uid: str | None = None,
+                           expected_enterprise_id: str | None = None,
+                           expected_realm: str | None = None) -> tuple[str, str, str]:
+    from .tencent import AuthFileChangedError
+
+    identity = _account_edit_identity(raw)
+    expected = (expected_uid, expected_enterprise_id, expected_realm)
+    if any(want is not None and want != actual for want, actual in zip(expected, identity)):
+        raise AuthFileChangedError('账号文件已更换，请刷新列表后重试')
+    return identity
+
+
 def account_expiry(value: object) -> int:
     """Unix 秒，缺失或超出可表示的日期范围时返回 0（未知）。"""
     if isinstance(value, bool):
@@ -167,19 +198,35 @@ def _weight_of(raw: dict) -> float:
     return value
 
 
+def _verify_routing_write(path: Path, identity: tuple[str, str, str], field: str, value: int | float) -> None:
+    """回读只核对账号归属和刚写的字段，容许外部进程同时换令牌。"""
+    from .tencent import AuthFileChangedError
+
+    current = _read_account_json(path)
+    allowed_types = (int,) if field == 'priority' else (int, float)
+    field_ok = (field not in current if value == 0 else
+                type(current.get(field)) in allowed_types and current[field] == value)
+    if field == 'priority':
+        field_ok = field_ok and _priority_key(current, writing=True) == 'priority'
+    if not field_ok or _account_edit_identity(current) != identity:
+        raise AuthFileChangedError('无法确认账号路由设置已保存，请刷新列表后重试')
+
+
 def set_account_weight(filename: str, weight: float,
-                       auth_dir: Path | None = None) -> dict:
+                       auth_dir: Path | None = None, **expected: str) -> dict:
     """只更新手写权重，保留凭据及其他字段；写入复用账号文件的原子替换。
 
     `weight` 传 0 = **清除**（恢复默认 1.0），与「把 1 写进文件」刻意区分：
     默认值不该出现在每个账号文件里，否则手改过的文件会被悄悄加上一个键。
     范围校验只在这里做（服务层唯一口径），路由负责把 ValueError 转成 400。
     """
-    from .tencent import _atomic_write_json
+    from .tencent import _atomic_write_json, _check_auth_snapshot
 
+    if isinstance(weight, bool):
+        raise ValueError('权重必须是数字')
     try:
         value = float(weight)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError('权重必须是数字') from exc
     if value != value or value in (float('inf'), float('-inf')):
         raise ValueError('权重必须是有限数字')
@@ -189,12 +236,147 @@ def set_account_weight(filename: str, weight: float,
     with _account_edit_lock(path):
         before = path.lstat()
         raw = _read_account_json(path)
+        identity = check_account_identity(raw, **expected)
+        _priority_key(raw, writing=True)
         if value == 0:
+            changed = 'weight' in raw
             raw.pop('weight', None)
         else:
+            changed = type(raw.get('weight')) not in (int, float) or raw.get('weight') != value
             raw['weight'] = value
-        _atomic_write_json(path, raw, expected=before)
-    return {'file': filename, 'weight': value}
+        if changed:
+            _atomic_write_json(path, raw, expected=before)
+            _verify_routing_write(path, identity, 'weight', value)
+        else:
+            _check_auth_snapshot(path, before)
+    return {'file': filename, 'weight': value, 'changed': changed}
+
+
+PRIORITY_MIN = -1000
+PRIORITY_MAX = 1000
+
+
+def _parse_priority(value: object) -> int:
+    # 与 Go 的 JSON int 和有符号十进制字符串一致。int() 还接受下划线和非 ASCII 数字。
+    if isinstance(value, str):
+        text = value.strip()
+        if len(text) <= 20 and re.fullmatch(r'[+-]?[0-9]+', text):
+            value = int(text)
+    if type(value) is not int or not -(1 << 63) <= value < (1 << 63):
+        raise ValueError('优先级必须是整数')
+    return value
+
+
+def _priority_key(raw: dict, *, writing: bool = False) -> str:
+    """旧文件与 Go encoding/json 一样读取最后一个匹配值。禁止把歧义静默写回。"""
+    keys = [key for key in raw if key.casefold() == 'priority']
+    if writing and (len(keys) > 1 or any(k in getattr(raw, 'repeated', ()) for k in keys)):
+        raise ValueError('账号的 priority 字段重复，请先核对账号文件')
+    return keys[-1] if keys else 'priority'
+
+
+def _priority_of(raw: dict) -> int:
+    """读取文件时容错，与 Go PickPriority 一致，写入时使用严格校验。"""
+    try:
+        value = _parse_priority(raw.get(_priority_key(raw), 0))
+    except ValueError:
+        return 0
+    return max(PRIORITY_MIN, min(PRIORITY_MAX, value))
+
+
+def _validate_priority(value: object) -> int:
+    value = _parse_priority(value)
+    if not PRIORITY_MIN <= value <= PRIORITY_MAX:
+        raise ValueError(f'优先级需在 {PRIORITY_MIN} 到 {PRIORITY_MAX} 之间')
+    return value
+
+
+def set_account_priority(filename: str, priority: object,
+                         auth_dir: Path | None = None, **expected: str) -> dict:
+    """只更新账号优先级（顶层 priority），保留凭据与其他字段；0 表示清除键。
+
+    写入沿用账号文件的原子替换与共享锁：加锁后重读，替换前核对文件快照，
+    避免覆盖并发续期或其它设置写入。范围校验只在这里做（服务层唯一口径）。
+    """
+    from .tencent import AuthFileChangedError, _atomic_write_json, _check_auth_snapshot
+
+    value = _validate_priority(priority)
+    path = _safe_file(filename, auth_dir)
+    original = None
+    with _account_edit_lock(path):
+        for _ in range(3):
+            before = path.lstat()
+            if not S_ISREG(before.st_mode):
+                raise ValueError('账号必须是普通文件，不能是符号链接')
+            try:
+                raw = _read_account_json(path)
+            except (ValueError, RecursionError) as exc:
+                raise ValueError('账号文件格式异常') from exc
+            identity = check_account_identity(raw, **expected)
+            if not identity[0]:
+                raise ValueError('账号文件缺少 uid，无法设置优先级')
+            # 可合并换令牌、改权重等独立变更。另一位管理员已改同一字段时不得覆盖。
+            key = _priority_key(raw, writing=True)
+            observed = (identity, key, type(raw.get(key)), raw.get(key), key in raw)
+            if original is not None and observed != original:
+                raise AuthFileChangedError('账号或优先级已更换，请刷新列表后重试')
+            original = observed
+            if value == 0:
+                changed = key in raw
+                raw.pop(key, None)
+            else:
+                changed = type(raw.get('priority')) is not int or raw.get('priority') != value
+                if key != 'priority':
+                    raw.pop(key)
+                raw['priority'] = value
+            try:
+                if changed:
+                    _atomic_write_json(path, raw, expected=before)
+                else:
+                    _check_auth_snapshot(path, before)
+            except AuthFileChangedError:
+                continue
+            if changed:
+                _verify_routing_write(path, identity, 'priority', value)
+            return {'file': path.name, 'uid': identity[0], 'priority': value,
+                    'changed': changed}
+    raise AuthFileChangedError('账号文件正在被频繁更新，请稍后重试')
+
+
+def save_account_priorities(entries: list[dict], auth_dir: Path | None = None) -> list[dict]:
+    """每条独立加锁和回执，续期冲突或文件不可用不应中断其余账号。"""
+    if not isinstance(entries, list) or not entries:
+        raise ValueError('items 必须是非空数组')
+    results: list[dict] = []
+    saved: set[str] = set()
+    for entry in entries:
+        filename = ''
+        try:
+            if not isinstance(entry, dict):
+                raise ValueError('items 条目必须是对象')
+            if not isinstance(entry.get('file'), str) or not entry['file'].strip():
+                raise ValueError('缺少账号文件名')
+            filename = entry['file'].strip()
+            expected = expected_account(entry)
+            if isinstance(entry, _DuplicateKeys) or entry.keys() - {'file', 'priority', *expected}:
+                raise ValueError('账号优先级条目有重复或未知字段')
+            key = os.path.normcase(filename)
+            if key in saved:
+                raise ValueError('同一账号文件不能重复提交')
+            written = set_account_priority(filename, entry.get('priority'), auth_dir, **expected)
+            saved.add(key)
+            results.append({'ok': True, **written})
+            continue
+        except RefreshLockBusy:
+            error = '账号正在续期，请稍后重试'
+        except FileNotFoundError:
+            error = '账号文件不存在'
+        except OSError:
+            error = '账号文件变更或无法写入，请检查权限并刷新列表后重试'
+        except ValueError as exc:
+            error = str(exc)
+        results.append({'ok': False, 'file': filename, 'error': error})
+    return results
 
 
 def _check_duplicate_uid(path: Path, uid: str) -> None:
@@ -532,6 +714,7 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
                 # 原样给出，不做钳制——界面要按文件里的真实值回显，
                 # 钳制与默认值只在选号时生效（上游 auth.PickWeight）。
                 'weight': _weight_of(raw),
+                'priority': _priority_of(raw),
                 'credit_reserve': credit_reserve,
                 # 账号级 skip_tasks（#437）只跳过自动签到和成长活动，
                 # 不改变账号是否参与转发，也不会关闭令牌续期。
@@ -661,12 +844,14 @@ def merge_pool_status(accounts: list[dict], status: dict,
     for a, identity, p, conflict in candidates:
         uid = a['uid']
         a.pop('checkin_at', None)
+        a.pop('cache_guard_paused', None)
         if conflict or (p and matches.get(identity, 0) > 1):
             a.update(in_pool=False, needs_relogin=False, checkin_supported=False, credits=None,
                      invalid_reason_code='ambiguous_identity',
                      invalid_reason='同一账号的版本、企业或启停文件冲突，请核对分组内的重复文件')
             for field in ('auth_status', 'manual_disabled', 'disabled', 'disabled_reason', 'cooling',
-                          'cool_reason', 'cool_remaining_sec', 'refresh_risk', 'active_credit_reserve'):
+                          'cool_reason', 'cool_remaining_sec', 'refresh_risk', 'active_credit_reserve',
+                          'active_priority'):
                 a.pop(field, None)
             continue
         paused_file = a.get('disabled_by_panel') is True
@@ -685,6 +870,9 @@ def merge_pool_status(accounts: list[dict], status: dict,
                                       and supports_checkin(a.get('realm', 'cn')))
         # 配置值与上游已加载的值分开显示。旧版上游未回报时不能猜成 0。
         a.pop('active_credit_reserve', None)
+        a.pop('active_priority', None)
+        if p and not paused_file and type(p.get('priority')) is int and PRIORITY_MIN <= p['priority'] <= PRIORITY_MAX:
+            a['active_priority'] = p['priority']
         if p and not paused_file and 'credit_reserve' in p:
             try:
                 a['active_credit_reserve'] = validate_credit_reserve(p['credit_reserve'])
@@ -772,7 +960,8 @@ def merge_pool_status(accounts: list[dict], status: dict,
             a['credits'] = credits if (
                 type(credits) in (int, float) and 0 <= credits <= 2**53 - 1 and math.isfinite(credits)
             ) else None
-        a['cooling'] = bool(p.get('cooling'))
+        a['cache_guard_paused'] = p.get('cache_guard_paused') is True
+        a['cooling'] = bool(p.get('cooling')) or a['cache_guard_paused']
         # 冷却剩余秒数：上游状态机给的是权威值（可能是它解析出的「上游重置时刻」，
         # 也可能是无时间文案时的有界退避）。展示出来，用户就知道还要等多久，
         # 而不是只看到一个「冷却中」干等。
@@ -919,7 +1108,7 @@ def read_account_file_any(filename: str, auth_dir: Path | None = None) -> dict:
 
 
 def set_account_disabled(filename: str, disabled: bool,
-                         auth_dir: Path | None = None) -> dict:
+                         auth_dir: Path | None = None, **expected: str) -> dict:
     """临时禁用 / 启用一个账号（改名实现）。返回 {file, disabled, ...}。
 
     实现原理
@@ -961,9 +1150,13 @@ def set_account_disabled(filename: str, disabled: bool,
         if _account_exists(destination):
             if _account_exists(source):
                 raise ValueError('同名的启用和停用文件同时存在，请先核对账号文件')
+            if expected:
+                check_account_identity(_read_account_json(destination), **expected)
             return {'file': destination.name, 'disabled': disabled, 'changed': False}
         if not _account_exists(source):
             raise ValueError(f'账号文件不存在：{base_path.name}')
+        if expected:
+            check_account_identity(_read_account_json(source), **expected)
         source.rename(destination)
         return {'file': destination.name, 'disabled': disabled, 'changed': True}
 
@@ -1026,7 +1219,7 @@ def _status_accounts(data: dict) -> dict:
         # 旧上游只提供运行中的配置和计数。能读到设置不代表可以判断账号是否入池。
         fields = ('single_account', 'active_accounts', 'prompt_reload', 'prompt_reload_error',
                   'total', 'healthy', 'disabled', 'cooling', 'in_flight_full', 'realm_totals',
-                  'sticky_sessions', 'redis_mode')
+                  'sticky_sessions', 'redis_mode', 'inference_direct')
         return {**{k: data[k] for k in fields if k in data}, 'connected': True, 'status_error': 'incomplete'}
     rows = data.get('accounts')
     if not isinstance(rows, list):
@@ -1073,6 +1266,7 @@ async def get_status(*, base_url: str | None = None, api_key: str | None = None)
 
     # 连接超时短一些：上游未运行时快速失败，避免拖慢管理端页面
     base = (base_url or config.WB2API_BASE).rstrip('/')
+    stamp = config._inference_config_stamp() if base_url is None else None
     try:
         async with config.http_client(10, connect=3, lane='upstream-status') as client:
             resp = await client.get(f'{base}/status', headers=_auth_headers(api_key))
@@ -1099,7 +1293,13 @@ async def get_status(*, base_url: str | None = None, api_key: str | None = None)
             del data['active_accounts']
         else:
             data['active_accounts'] = active
-    return _status_accounts(data)
+    if not isinstance(data.get('inference_direct'), bool):
+        data.pop('inference_direct', None)
+    status = _status_accounts(data)
+    # 仅信任已通过校验的默认上游状态，不能让其它分组或无效响应切换本地出口。
+    if base_url is None and stamp == config._inference_config_stamp():
+        config.set_runtime_inference_direct(status.get('inference_direct'))
+    return status
 
 
 def _admin_route_missing(resp: object) -> bool:
@@ -2144,15 +2344,29 @@ async def get_upstream_stats() -> dict:
 
 
 async def get_models() -> tuple[bool, list | dict]:
+    """只接收模型列表，不将异常原文、响应正文或 URL 带入面板诊断。"""
     try:
         async with config.http_client(15, connect=3) as client:
-            resp = await client.get(f'{config.WB2API_BASE}/v1/models', headers=_auth_headers())
-        if resp.status_code >= 400:
-            return False, {'error': f'上游返回 {resp.status_code}'}
+            resp = await client.get(f'{config.WB2API_BASE}/v1/models', headers=_auth_headers(),
+                                    follow_redirects=False)
+    except Exception:  # noqa: BLE001
+        return False, {'error': '无法连接上游模型接口'}
+    if resp.status_code != 200:
+        error = {'error': f'上游返回 {resp.status_code}', 'status': resp.status_code}
+        if wait := retry_seconds(resp.headers):
+            error['retry_after'] = wait
+        return False, error
+    try:
         body = resp.json()
-        return True, body.get('data', body)
-    except Exception as exc:  # noqa: BLE001
-        return False, {'error': _err_text(exc)}
+    except (ValueError, RecursionError):
+        body = None
+    if isinstance(body, dict):
+        # 错误信封有时也带 data，不能据此展示一份未确认的目录。
+        ok = not body.get('error') and body.get('success', True) is True and str(body.get('code', 0)) in ('0', '200')
+        body = body.get('data') if ok else None
+    if not isinstance(body, list):
+        return False, {'error': '上游模型响应格式异常', 'code': 'invalid_response'}
+    return True, body
 
 
 def models_source(items: list) -> str:
@@ -2591,6 +2805,8 @@ def load_upstream_config(*, include_model_prompts: bool = False) -> dict:
         view['upstream'].pop('device_token', None)
     view['upstream'] = {
         **(view.get('upstream') if isinstance(view.get('upstream'), dict) else {}),
+        # 聊天链路开关：上游缺省 false（生成走账号绑定 SOCKS5），界面必须显示实际生效值。
+        'inference_direct': upst.get('inference_direct') is True,
         'has_device_token': bool(dev),
         'device_token_masked': _mask(dev) if dev else '',
     }
@@ -2896,7 +3112,7 @@ def _sanitize_section(section: str, incoming: dict) -> dict:
             if len(val) > _UPSTREAM_TEXT_MAX:
                 raise ValueError(f'upstream.{key} 过长（上限 {_UPSTREAM_TEXT_MAX} 字符）')
             out[key] = val
-        elif section == 'upstream' and key in ('passthrough_ip', 'gzip_body'):
+        elif section == 'upstream' and key in ('passthrough_ip', 'gzip_body', 'inference_direct'):
             # 布尔开关先登记：未登记的键会被当成「未知键」静默忽略，用户在界面上
             # 关掉 gzip 却没生效（issue #297 的排障路径依赖这个开关）。
             if not isinstance(raw, bool):
@@ -2973,6 +3189,18 @@ def save_upstream_config(patch: dict, *, include_model_prompts: bool = False) ->
         raise ValueError(f'上游配置文件解析失败，已取消保存: {exc}') from exc
     if not isinstance(cfg, dict):
         raise ValueError('上游配置文件不是合法的 JSON 对象，已取消保存')
+
+    upstream = patch.get('upstream')
+    update_direct = isinstance(upstream, dict) and 'inference_direct' in upstream
+    if update_direct:
+        stored = cfg.get('upstream', {})
+        if not isinstance(stored, dict):
+            raise ValueError('upstream 必须是 JSON 对象')
+        if ((isinstance(cfg, _DuplicateKeys) and 'upstream' in cfg.duplicates)
+                or (isinstance(stored, _DuplicateKeys) and 'inference_direct' in stored.duplicates)
+                or any(k != 'upstream' and k.casefold() == 'upstream' for k in cfg)
+                or any(k != 'inference_direct' and k.casefold() == 'inference_direct' for k in stored)):
+            raise ValueError('上游配置中存在重复或大小写不一致的 upstream.inference_direct，请先核对')
 
     if _duplicate_prompt_keys(cfg):
         raise ValueError('上游提示词配置存在重复键，请先检查配置文件，已取消保存')
@@ -3112,6 +3340,10 @@ def save_upstream_config(patch: dict, *, include_model_prompts: bool = False) ->
         actual = result.get('pool', {}).get('active_account_limit')
         if not _valid_active_count(actual) or actual != pool['active_account_limit']:
             raise UpstreamConfigConflict('未能确认本次固定接单人数已保存，请刷新页面后重新核对')
+    if update_direct:
+        if result.get('upstream', {}).get('inference_direct') is not upstream['inference_direct']:
+            raise UpstreamConfigConflict('未能确认本次聊天代理设置已保存，请刷新页面后重新核对')
+        config.set_runtime_inference_direct(upstream['inference_direct'])
     if watched and previous == _settings_except_watched(cfg):
         result['_watched_only'] = True
     return result

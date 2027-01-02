@@ -455,6 +455,21 @@ class ProxyReloadTest(_Base):
             self.assertNotIn('reload_hint', response.json())
         self.assertEqual(self.schedule.call_count, 4)
 
+    def test_priority_survives_create_list_edit_and_rename(self) -> None:
+        created = self.client.post('/api/proxy-routes', json={
+            'name': 'px-priority', 'url': 'http://priority.invalid:8080', 'priority': 42})
+        self.assertEqual(created.status_code, 200, created.text)
+        self.assertEqual(created.json()['priority'], 42)
+        self.assertEqual(self._routes()['px-priority']['priority'], 42)
+        listed = self.client.get('/api/proxy-routes')
+        self.assertEqual(listed.status_code, 200, listed.text)
+        row = next(item for item in listed.json()['routes'] if item['name'] == 'px-priority')
+        self.assertEqual(row['priority'], 42)
+        renamed = self.client.put('/api/proxy-routes/px-priority', json={'new_name': 'px-priority-2'})
+        self.assertEqual(renamed.status_code, 200, renamed.text)
+        self.assertEqual(renamed.json()['priority'], 42)
+        self.assertEqual(self._routes()['px-priority-2']['priority'], 42)
+
     def test_binding_failure_is_reported_after_config_was_saved(self) -> None:
         for rename in (False, True):
             with self.subTest(rename=rename):
@@ -769,7 +784,9 @@ class UpdaterEnvInjectionTest(_Base):
         # `_claim_lock()` 会真的建锁并把 pid 改写成假 worker pid（1）。下次跑
         # 同一用例时 `_lock_active()` 认为更新仍在进行，这条与锁无关的用例就会
         # 莫名其妙变红 —— 套件因此不可重复。
-        with mock.patch.object(updater, '_updater_script', return_value=script), \
+        # 此处验证能够启动更新器的部署方式。Windows native 的拒绝路径单独测试。
+        with mock.patch.object(updater.config, 'WB2API_MODE', 'docker'), \
+                mock.patch.object(updater, '_updater_script', return_value=script), \
                 mock.patch.object(updater, '_lock_active', return_value=False), \
                 mock.patch.object(updater.subprocess, 'Popen', fake_popen), \
                 mock.patch.object(updater, '_write_initial_status'), \
